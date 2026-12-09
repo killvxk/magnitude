@@ -29,9 +29,13 @@ use std::sync::{Arc, OnceLock};
 type NvrtcResult = c_int;
 type Program = *mut std::ffi::c_void;
 
-/// The NVRTC major version the backend bundles (release 12.9). It sets the
-/// driver floor: CUDA minor-version compatibility guarantees its CUBIN on
-/// every driver of the same major (`DriverApiVersion::MINIMUM`).
+/// The NVRTC major version the backend bundles: release 12.9 everywhere NVIDIA publishes it,
+/// release 13.4 on Windows ARM64, whose oldest redistributable is 13.4. It sets the
+/// driver floor: CUDA minor-version compatibility guarantees its CUBIN on every driver of
+/// the same major (`DriverApiVersion::MINIMUM`).
+#[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+pub const BUNDLED_MAJOR: u32 = 13;
+#[cfg(not(all(target_os = "windows", target_arch = "aarch64")))]
 pub const BUNDLED_MAJOR: u32 = 12;
 
 /// Environment setting naming the directory that holds NVRTC and its
@@ -39,7 +43,9 @@ pub const BUNDLED_MAJOR: u32 = 12;
 /// engine development setting, not part of the installed runtime contract.
 pub const DIRECTORY_SETTING: &str = "SEISMIC_NVRTC_DIRECTORY";
 
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+const LIBRARY: &str = "nvrtc64_130_0.dll";
+#[cfg(all(target_os = "windows", not(target_arch = "aarch64")))]
 const LIBRARY: &str = "nvrtc64_120_0.dll";
 #[cfg(not(target_os = "windows"))]
 const LIBRARY: &str = "libnvrtc.so.12";

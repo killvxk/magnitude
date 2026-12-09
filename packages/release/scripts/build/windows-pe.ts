@@ -1,14 +1,23 @@
 import { readFile } from "node:fs/promises"
 
+export type WindowsPeArchitecture = "x86" | "x64" | "arm64"
+
+/** The COFF `Machine` values of the PEs this release builds. */
+const PE_ARCHITECTURES: Readonly<Record<number, WindowsPeArchitecture>> = {
+  0x014c: "x86",
+  0x8664: "x64",
+  0xaa64: "arm64",
+}
+
 export interface EmbeddedPeSummary {
   readonly offset: number
-  readonly architecture: "x86" | "x64"
+  readonly architecture: WindowsPeArchitecture
   readonly signed: boolean
   readonly certTableSize: number
 }
 
 export interface WindowsPeInspection {
-  readonly architecture: "x86" | "x64"
+  readonly architecture: WindowsPeArchitecture
   readonly signed: boolean
   readonly certTableSize: number
   readonly hasResourceSection: boolean
@@ -69,9 +78,10 @@ const scanEmbeddedPes = (section: Buffer): readonly EmbeddedPeSummary[] => {
           const numRvaOff = optOff + (isPe32Plus ? 108 : 92)
           const numRva = numRvaOff + 4 <= section.length ? section.readUInt32LE(numRvaOff) : 0
           const certSize = numRva > 4 && ddOff + 40 <= section.length ? section.readUInt32LE(ddOff + 4 * 8 + 4) : 0
+          const machine = section.readUInt16LE(idx + peOff + 4)
           found.push({
             offset: idx,
-            architecture: isPe32Plus ? "x64" : "x86",
+            architecture: PE_ARCHITECTURES[machine] ?? (isPe32Plus ? "x64" : "x86"),
             signed: certSize > 0,
             certTableSize: certSize,
           })
@@ -137,7 +147,7 @@ export const inspectWindowsPeBuffer = (data: Buffer): WindowsPeInspection => {
   }
 
   return {
-    architecture: isPe32Plus ? "x64" : "x86",
+    architecture: PE_ARCHITECTURES[data.readUInt16LE(peOff + 4)] ?? (isPe32Plus ? "x64" : "x86"),
     signed: certTableSize > 0,
     certTableSize,
     hasResourceSection: rsrcBuf.length > 0,
@@ -154,6 +164,8 @@ export interface WindowsPeExpectations {
   readonly requireVersionInfo?: boolean
   readonly requireManifest?: boolean
   readonly expectedOriginalFilename?: string
+  /** The COFF machine the payload must carry, so a cross build proves its architecture. */
+  readonly expectedArchitecture?: WindowsPeArchitecture
 }
 
 /** Assert AV-hygiene and Authenticode invariants on a built Windows PE binary. */
@@ -162,6 +174,9 @@ export const verifyWindowsPeBinary = async (
   expectations: WindowsPeExpectations,
 ): Promise<WindowsPeInspection> => {
   const inspection = inspectWindowsPeBuffer(await readFile(filePath))
+  if (expectations.expectedArchitecture && inspection.architecture !== expectations.expectedArchitecture) {
+    throw new Error(`${filePath} is ${inspection.architecture}, expected ${expectations.expectedArchitecture}`)
+  }
   if (expectations.requireSigned && !inspection.signed) {
     throw new Error(`${filePath} is missing an Authenticode signature`)
   }

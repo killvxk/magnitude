@@ -13,5 +13,5 @@ export const verifyInstallationDownload = (options: {
   readonly version?: string
   readonly package: string
 }) => Effect.runPromise(
-  verifyWindowsInstallationDownload({ ...options, publicKey: trustedKey }).pipe(Effect.provide(BunContext.layer),
+  verifyWindowsInstallationDownload({ ...options, arch: process.arch, publicKey: trustedKey }).pipe(Effect.provide(BunContext.layer),
     Effect.catchAll(error => Effect.sync(() => { process.stderr.write(`${error.message}\n`); process.exitCode = 1 }))))

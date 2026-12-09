@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url"
 import { DesktopBuildFailed } from "./desktop"
 import { ReleaseArtifactSchema } from "../../src/contracts"
 import { sha256File } from "../../src/macos-app"
-import { windowsDesktopInstaller } from "../../src/targets"
+import { windowsDesktopInstaller, type WindowsHostId } from "../../src/targets"
 import { windowsCompanyName } from "./common"
 import { signWindowsCode, windowsSigning, windowsSigningScript } from "./windows-signing"
 
@@ -68,7 +68,7 @@ export const renderWindowsInstallationInventory = (input: typeof WindowsInstalle
 )
 
 /** One validated file set governs extraction, removal and the installed inventory. */
-export const renderWindowsInstaller = (template: string, input: typeof WindowsInstallerInput.Encoded) => Effect.gen(function* () {
+export const renderWindowsInstaller = (template: string, host: WindowsHostId, input: typeof WindowsInstallerInput.Encoded) => Effect.gen(function* () {
   const { options, files, directories, versionParts } = yield* prepareWindowsInstallerInput(input)
   const company = windowsCompanyName()
   const prefix = `!define MAGNITUDE_VERSION "${quote(options.version)}"\n!define MAGNITUDE_PUBLISHER "${quote(company)}"`
@@ -91,7 +91,7 @@ export const renderWindowsInstaller = (template: string, input: typeof WindowsIn
     `VIAddVersionKey "LegalCopyright" "Copyright (c) ${quote(company)}"`,
     `VIAddVersionKey "FileDescription" "Magnitude Setup"`,
     `VIAddVersionKey "InternalName" "Magnitude-setup"`,
-    `VIAddVersionKey "OriginalFilename" "${quote(windowsDesktopInstaller(options.version))}"`,
+    `VIAddVersionKey "OriginalFilename" "${quote(windowsDesktopInstaller(host, options.version))}"`,
     `VIAddVersionKey "FileVersion" "${quote(options.version)}"`,
     `VIAddVersionKey "ProductVersion" "${quote(options.version)}"`,
   ].join("\n")
@@ -101,6 +101,7 @@ export const renderWindowsInstaller = (template: string, input: typeof WindowsIn
 /** Package a matched application with an explicitly built x86 NSIS helper. */
 export const buildWindowsDesktopInstaller = (options: {
   readonly app: string; readonly guard: string; readonly makensis: string
+  readonly host: WindowsHostId
   readonly version: string; readonly revision: number; readonly output: string
 }) => Effect.scoped(Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem
@@ -161,7 +162,7 @@ export const buildWindowsDesktopInstaller = (options: {
   const candidate = join(stage, "Magnitude-setup.exe")
   const template = yield* fs.readFileString(join(root, "packages/release/resources/windows/desktop.nsi"))
   yield* fs.copyFile(join(root, "packages/release/resources/windows/Magnitude.ico"), join(stage, "Magnitude.ico"))
-  const script = yield* renderWindowsInstaller(template, { version: options.version, revision: options.revision, files: files as [string, ...string[]] })
+  const script = yield* renderWindowsInstaller(template, options.host, { version: options.version, revision: options.revision, files: files as [string, ...string[]] })
   const inventory = yield* renderWindowsInstallationInventory({ version: options.version, revision: options.revision, files: files as [string, ...string[]] })
   yield* fs.writeFile(join(stage, "installation-files.txt"), Buffer.from(`\uFEFF${inventory}`, "utf16le"))
   const scriptPath = join(stage, "desktop.nsi")
@@ -175,10 +176,10 @@ export const buildWindowsDesktopInstaller = (options: {
   if ((yield* fs.stat(candidate)).size === 0n) return yield* new DesktopBuildFailed({ message: "Windows installer compilation produced an empty artifact" })
   yield* signWindowsCode(candidate)
   yield* fs.makeDirectory(options.output, { recursive: true })
-  const output = resolve(options.output, windowsDesktopInstaller(options.version))
+  const output = resolve(options.output, windowsDesktopInstaller(options.host, options.version))
   yield* fs.copyFile(candidate, output)
   const artifact = yield* Schema.decodeUnknown(ReleaseArtifactSchema)({
-    id: "desktop-windows-x64-msvc", kind: "desktop", host: "windows-x64-msvc",
+    id: `desktop-${options.host}`, kind: "desktop", host: options.host,
     filename: basename(output), bytes: Number((yield* fs.stat(output)).size),
     sha256: yield* sha256File(output),
   })

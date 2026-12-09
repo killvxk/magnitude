@@ -31,6 +31,8 @@ const buildSyntheticPe = (options: {
   readonly signed?: boolean
   readonly rsrc?: Buffer
   readonly bun?: Buffer
+  /** The COFF `Machine` the fixture carries; x64 unless a test says otherwise. */
+  readonly machine?: number
 } = {}): Buffer => {
   const sections: Array<{ readonly name: string; readonly data: Buffer }> = []
   if (options.rsrc) sections.push({ name: ".rsrc", data: options.rsrc })
@@ -58,7 +60,7 @@ const buildSyntheticPe = (options: {
   buf[3] = 0x00
   buf.writeUInt32LE(peOff, 0x3c)
   buf.writeUInt32LE(0x00004550, peOff) // PE\0\0
-  buf.writeUInt16LE(0x8664, peOff + 4) // x64
+  buf.writeUInt16LE(options.machine ?? 0x8664, peOff + 4) // x64 by default
   buf.writeUInt16LE(sectionRecords.length, peOff + 6)
   buf.writeUInt16LE(optHeaderSize, peOff + 20)
 
@@ -124,6 +126,17 @@ describe("Windows PE binary hygiene validator", () => {
 
     await expect(verifyWindowsPeBinary(file, { requireSigned: true, requireEmbeddedSigned: true }))
       .rejects.toThrow("unsigned embedded PE binary")
+  })
+
+  it("reads the COFF machine, so an ARM64 payload proves its architecture", async () => {
+    const binary = buildSyntheticPe({ signed: true, machine: 0xaa64 })
+    expect(inspectWindowsPeBuffer(binary).architecture).toBe("arm64")
+    const dir = mkdtempSync(join(tmpdir(), "magnitude-pe-test-"))
+    tempRoots.push(dir)
+    const file = join(dir, "magnitude-cli.exe")
+    writeFileSync(file, binary)
+    await expect(verifyWindowsPeBinary(file, { expectedArchitecture: "arm64" })).resolves.toMatchObject({ architecture: "arm64" })
+    await expect(verifyWindowsPeBinary(file, { expectedArchitecture: "x64" })).rejects.toThrow("is arm64, expected x64")
   })
 
   it("rejects InternalName=bun, blank OriginalFilename, and missing manifest", async () => {

@@ -23,7 +23,7 @@ const run = Effect.gen(function* () {
   for (const version of ["1.2.3", "1.2.4", "1.2.5"]) {
     yield* fs.writeFileString(join(app, "resources/fixture-version.txt"), version)
     yield* buildWindowsDesktopInstaller({ app, guard: join(root, "MagnitudeInstallGuard.dll"), makensis,
-      version, revision: 0, output: join(root, version) })
+      host: "windows-x64-msvc", version, revision: 0, output: join(root, version) })
   }
 })
 BunRuntime.runMain(run.pipe(Effect.provide(BunContext.layer)))

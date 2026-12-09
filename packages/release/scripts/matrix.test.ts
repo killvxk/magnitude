@@ -10,6 +10,7 @@ describe("release build and consumer matrices", () => {
       id: "darwin-x64",
       runner: "blacksmith-12vcpu-macos-15",
       rustTarget: "x86_64-apple-darwin",
+      architecture: "x64",
     })
     expect(darwinX64Consumer).toEqual({
       id: "darwin-x64",

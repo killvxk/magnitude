@@ -5,6 +5,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $Directory = [IO.Path]::GetFullPath($Directory)
+$hostId = Split-Path -Leaf $Directory
 $installation = Join-Path $env:LOCALAPPDATA 'Programs\Magnitude'
 if (Test-Path -LiteralPath $installation) { throw 'Installed acceptance requires a disposable Windows consumer without Magnitude installed.' }
 if ($RequireSignature -and [string]::IsNullOrWhiteSpace($env:MAGNITUDE_WINDOWS_PUBLISHER)) { throw 'Missing expected Windows publisher.' }
@@ -29,8 +30,8 @@ function AssertSignature([string]$Path, [switch]$AllowMicrosoftRuntime, [switch]
   }
 }
 
-$record = Get-Content -Raw -LiteralPath (Join-Path $Directory 'desktop-windows-x64-msvc.artifact.json') | ConvertFrom-Json
-if ($record.id -ne 'desktop-windows-x64-msvc' -or $record.filename -ne [IO.Path]::GetFileName($record.filename)) {
+$record = Get-Content -Raw -LiteralPath (Join-Path $Directory "desktop-$hostId.artifact.json") | ConvertFrom-Json
+if ($record.id -ne "desktop-$hostId" -or $record.filename -ne [IO.Path]::GetFileName($record.filename)) {
   throw 'Unexpected installer artifact identity.'
 }
 $installer = Join-Path $Directory $record.filename
@@ -78,7 +79,7 @@ $scratch = Join-Path ([IO.Path]::GetTempPath()) ('magnitude-installed-consumer-'
 New-Item -ItemType Directory $scratch | Out-Null
 try {
   foreach ($kind in @('cli', 'acn', 'icn-base')) {
-    & tar.exe -xzf (Join-Path $Directory "magnitude-$kind-windows-x64-msvc.tar.gz") -C $scratch
+    & tar.exe -xzf (Join-Path $Directory "magnitude-$kind-$hostId.tar.gz") -C $scratch
     if ($LASTEXITCODE -ne 0) { throw "Could not extract accepted $kind archive." }
   }
   $engine = Join-Path $scratch 'bin\magnitude-inference.exe'

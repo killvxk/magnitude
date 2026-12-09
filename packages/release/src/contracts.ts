@@ -15,6 +15,7 @@ const Host = Schema.Literal(
   "linux-arm64-gnu",
   "linux-x64-gnu",
   "windows-x64-msvc",
+  "windows-arm64-msvc",
 )
 const releaseArtifactFields = {
   id: NonEmpty,

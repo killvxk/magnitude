@@ -1,15 +1,17 @@
 param(
   [Parameter(Mandatory=$true)][string]$Headers,
   [Parameter(Mandatory=$true)][string]$NodeLibrary,
-  [Parameter(Mandatory=$true)][string]$Output
+  [Parameter(Mandatory=$true)][string]$Output,
+  [ValidateSet("x64", "arm64")][string]$Architecture = "x64"
 )
 $ErrorActionPreference = 'Stop'
-. (Join-Path $PSScriptRoot 'windows-toolchain.ps1')
+. (Join-Path $PSScriptRoot 'windows-toolchain.ps1') -TargetArchitecture $(if ($Architecture -eq 'arm64') { 'arm64' } else { 'amd64' })
 $packageRoot = Split-Path -Parent $PSScriptRoot
-if (-not (Test-Path (Join-Path $Headers 'node_api.h')) -or -not (Test-Path $NodeLibrary)) { throw 'Node-API headers and an x64 Node import library are required.' }
+if (-not (Test-Path (Join-Path $Headers 'node_api.h')) -or -not (Test-Path $NodeLibrary)) { throw "Node-API headers and an $Architecture Node import library are required." }
 $Headers = (Resolve-Path $Headers).Path
 $NodeLibrary = (Resolve-Path $NodeLibrary).Path
 $Output = [IO.Path]::GetFullPath($Output)
+$machine = if ($Architecture -eq 'arm64') { 'ARM64' } else { 'X64' }
 $buildRoot = Join-Path ([IO.Path]::GetTempPath()) ('Magnitude native build ' + [Guid]::NewGuid())
 New-Item -ItemType Directory $buildRoot | Out-Null
 New-Item -ItemType Directory -Force (Split-Path -Parent $Output) | Out-Null
@@ -29,7 +31,7 @@ try {
   & (Join-Path $PSScriptRoot 'windows-version-resource.ps1') `
     -FileDescription 'Magnitude Desktop Host' -InternalName 'desktop-host' `
     -OriginalFilename 'desktop-host.node' -FileType dll -OutputRes $versionResource
-  & link.exe /nologo /DLL /MACHINE:X64 /DYNAMICBASE /NXCOMPAT /DELAYLOAD:node.exe "/OUT:$Output" `
+  & link.exe /nologo /DLL /MACHINE:$machine /DYNAMICBASE /NXCOMPAT /DELAYLOAD:node.exe "/OUT:$Output" `
     desktop-host.obj application-memory.obj windows-job.obj windows-job-napi.obj windows-security.obj windows-update-signature.obj windows-update-napi.obj windows-process-napi.obj windows-proxy.obj windows-pipe.obj windows-pipe-napi.obj windows-delay-load.obj $versionResource $NodeLibrary delayimp.lib advapi32.lib shell32.lib ole32.lib user32.lib wintrust.lib crypt32.lib winhttp.lib
   if ($LASTEXITCODE -ne 0) { throw 'Native Windows addon linking failed.' }
 } finally {

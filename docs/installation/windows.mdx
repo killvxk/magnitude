@@ -6,10 +6,14 @@ description: "Install Magnitude on Windows."
 ## Requirements
 
 - Windows 10 version 1809 or later, or Windows 11.
-- An x64 system for the native Windows build.
+- An x64 or ARM64 system for the native Windows build.
 - Free disk space for the app and downloaded models.
 
 The current Windows build supports CPU inference and compatible NVIDIA CUDA or Vulkan GPUs on Windows. See [Hardware](/hardware).
+
+## Windows on ARM
+
+The ARM64 build runs natively on Windows on ARM machines and needs no emulation. CPU and Vulkan inference work as they do on x64. NVIDIA's CUDA compiler runtime for Windows on ARM64 starts at CUDA 13.4, so CUDA inference on ARM64 requires a driver that new; on older drivers the app falls back to Vulkan or the CPU. Everything else, including installing, updating and removing the app, works the same way as on x64.
 
 ## Download the installer
 

@@ -17,10 +17,10 @@ describe("Windows installer file contract", () => {
     ["a", "A"], ["a", "a/b"], ["Resources/a", "resources/b"], ["Uninstall Magnitude.exe"], ["Uninstall Magnitude.exe/child"],
     ["resources/installation-files.txt"], ["resources"],
   ])("rejects case/ownership collisions %j", async (...files) => {
-    await expect(Effect.runPromise(renderWindowsInstaller(template, { ...input, files: files as [string, ...string[]] }))).rejects.toThrow()
+    await expect(Effect.runPromise(renderWindowsInstaller(template, "windows-x64-msvc", { ...input, files: files as [string, ...string[]] }))).rejects.toThrow()
   })
   it("uses one payload list for extraction and handle-relative removal", async () => {
-    const result = await Effect.runPromise(renderWindowsInstaller(template, input))
+    const result = await Effect.runPromise(renderWindowsInstaller(template, "windows-x64-msvc", input))
     expect(result).toContain('File "/oname=app.asar" "payload\\resources\\app.asar"')
     expect(result).toContain('RemovePayload(w "resources\\app.asar", i 0)')
     expect(result).toContain('RemovePayload(w "resources", i 1)')
@@ -40,21 +40,21 @@ describe("Windows installer file contract", () => {
     ])
   })
   it("escapes both NSIS quoting contexts and interpolation", async () => {
-    const result = await Effect.runPromise(renderWindowsInstaller(template, { ...input, files: ["resources/O'Brien$.txt"] }))
+    const result = await Effect.runPromise(renderWindowsInstaller(template, "windows-x64-msvc", { ...input, files: ["resources/O'Brien$.txt"] }))
     expect(result).toContain("O$\\'Brien$$.txt")
     expect(result).not.toContain("O'Brien$.txt")
   })
   it.each(["01.2.3", "1.2.3\n!system bad", "v1.2.3", "65536.2.3"])("rejects invalid native release version %j", async version => {
-    await expect(Effect.runPromise(renderWindowsInstaller(template, { ...input, version }))).rejects.toThrow()
+    await expect(Effect.runPromise(renderWindowsInstaller(template, "windows-x64-msvc", { ...input, version }))).rejects.toThrow()
   })
   it("refuses missing or duplicated template sections", async () => {
-    await expect(Effect.runPromise(renderWindowsInstaller(template + "@REMOVE_FILES@", input))).rejects.toThrow()
-    await expect(Effect.runPromise(renderWindowsInstaller("@PAYLOAD_FILES@", input))).rejects.toThrow()
+    await expect(Effect.runPromise(renderWindowsInstaller(template + "@REMOVE_FILES@", "windows-x64-msvc", input))).rejects.toThrow()
+    await expect(Effect.runPromise(renderWindowsInstaller("@PAYLOAD_FILES@", "windows-x64-msvc", input))).rejects.toThrow()
   })
 })
 
 describe("Windows installer link registration", () => {
-  const script = Effect.runSync(renderWindowsInstaller(readFileSync(join(import.meta.dirname, "../../resources/windows/desktop.nsi"), "utf8"), input))
+  const script = Effect.runSync(renderWindowsInstaller(readFileSync(join(import.meta.dirname, "../../resources/windows/desktop.nsi"), "utf8"), "windows-x64-msvc", input))
   const install = script.slice(script.indexOf('Section "Magnitude"'), script.indexOf("SectionEnd"))
   const uninstall = script.slice(script.indexOf('Section "Uninstall"'))
   it("registers no magnitude:// handler, and removes an earlier version's only while it names this installation", () => {
@@ -66,7 +66,7 @@ describe("Windows installer link registration", () => {
 })
 
 describe("Windows installer stage", () => {
-  const script = Effect.runSync(renderWindowsInstaller(readFileSync(join(import.meta.dirname, "../../resources/windows/desktop.nsi"), "utf8"), input))
+  const script = Effect.runSync(renderWindowsInstaller(readFileSync(join(import.meta.dirname, "../../resources/windows/desktop.nsi"), "utf8"), "windows-x64-msvc", input))
   const install = script.slice(script.indexOf('Section "Magnitude"'), script.indexOf("SectionEnd"))
   it("removes the stage after a fresh install moves the payload out", () => {
     const fresh = install.slice(install.indexOf('Rename "$Stage" "$INSTDIR"'))
@@ -118,7 +118,7 @@ describe("Windows installer source boundary", () => {
       }
       const output = join(fixture, "output")
       const result = yield* Effect.exit(buildWindowsDesktopInstaller({
-        app, guard, makensis: join(fixture, "compiler-must-not-run"), output, version: "1.2.3", revision: 1,
+        app, guard, makensis: join(fixture, "compiler-must-not-run"), host: "windows-x64-msvc", output, version: "1.2.3", revision: 1,
       }))
       expect(Exit.isFailure(result)).toBe(true)
       if (Exit.isFailure(result)) expect(Cause.pretty(result.cause)).toContain(scenario === "redirected payload" ? "redirected path" : "x86 PE DLL")

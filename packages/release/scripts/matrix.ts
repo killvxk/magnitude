@@ -5,6 +5,7 @@ const buildEntry = (host: ReleaseHost) => ({
   id: host.id,
   runner: host.runner,
   rustTarget: host.rustTarget,
+  architecture: host.id.includes("arm64") ? "arm64" : "x64",
 })
 
 const consumerEntry = (host: ReleaseHost) => ({

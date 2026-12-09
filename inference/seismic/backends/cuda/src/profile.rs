@@ -2680,15 +2680,18 @@ mod floor_tests {
 
     #[test]
     fn the_driver_floor_is_the_bundled_nvrtc_major() {
-        assert_eq!(DriverApiVersion::MINIMUM, DriverApiVersion(12_000));
-        for rejected in [11_010, 11_080, 11_090] {
+        // Windows ARM64 bundles NVRTC 13.4, so the floor follows the bundled major rather
+        // than a fixed 12.0.
+        let major = nvrtc::BUNDLED_MAJOR;
+        assert_eq!(DriverApiVersion::MINIMUM, DriverApiVersion(major * 1000));
+        for rejected in [(major - 1) * 1000 + 10, (major - 1) * 1000 + 80, (major - 1) * 1000 + 90] {
             let error = admit_driver(DriverApiVersion(rejected)).unwrap_err();
             assert!(
-                matches!(&error, TargetError::UnsupportedDriver(reason) if reason.contains("12.0")),
+                matches!(&error, TargetError::UnsupportedDriver(reason) if reason.contains(&format!("{major}.0"))),
                 "{error:?}"
             );
         }
-        for admitted in [12_000, 12_020, 12_090, 13_000] {
+        for admitted in [major * 1000, major * 1000 + 20, major * 1000 + 90, (major + 1) * 1000] {
             admit_driver(DriverApiVersion(admitted)).unwrap();
         }
     }

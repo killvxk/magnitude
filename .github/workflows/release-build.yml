@@ -326,8 +326,18 @@ jobs:
         shell: pwsh
         run: |
           $installerRoot = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer'
-          $installation = & (Join-Path $installerRoot 'vswhere.exe') -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-          if (!$installation) { throw 'Visual Studio C++ Build Tools are required.' }
+          $vswhere = Join-Path $installerRoot 'vswhere.exe'
+          $compiler = if ('${{ matrix.architecture }}' -eq 'arm64') { 'Microsoft.VisualStudio.Component.VC.Tools.ARM64' } else { 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64' }
+          $installation = & $vswhere -latest -products '*' -requires $compiler -property installationPath
+          if (!$installation) {
+            $installation = & $vswhere -latest -products '*' -property installationPath
+            if (!$installation) { throw 'Visual Studio C++ Build Tools are required.' }
+            $arguments = @('modify', '--installPath', "`"$installation`"", '--add', $compiler, '--quiet', '--norestart')
+            $setup = Start-Process -FilePath (Join-Path $installerRoot 'setup.exe') -ArgumentList $arguments -Wait -PassThru
+            if ($setup.ExitCode -notin @(0, 3010)) { throw "Visual Studio component installation failed ($($setup.ExitCode))." }
+            $installation = & $vswhere -latest -products '*' -requires $compiler -property installationPath
+            if (!$installation) { throw "Visual Studio $compiler is required." }
+          }
           $cmake = Join-Path $installation 'Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe'
           $ninja = Join-Path $installation 'Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe'
           if (!(Test-Path $cmake) -or !(Test-Path $ninja)) {
@@ -360,7 +370,7 @@ jobs:
           subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
       - name: Build Windows host
         shell: pwsh
-        run: ./packages/release/scripts/build/windows.ps1 -CatalogDirectory catalog-inputs -OutputDirectory "release/${{ matrix.id }}"
+        run: ./packages/release/scripts/build/windows.ps1 -Architecture ${{ matrix.architecture }} -CatalogDirectory catalog-inputs -OutputDirectory "release/${{ matrix.id }}"
         env:
           MAGNITUDE_WINDOWS_DISTRIBUTION: ${{ inputs.windows_distribution && 'artifact-signing' || 'unsigned' }}
           MAGNITUDE_WINDOWS_PUBLISHER: ${{ vars.WINDOWS_SIGNING_PUBLISHER }}
@@ -550,13 +560,13 @@ jobs:
       - run: bun install --frozen-lockfile
       - uses: actions/download-artifact@v4
         with:
-          name: host-windows-x64-msvc
-          path: release/windows-x64-msvc
-      - run: bun run packages/release/scripts/validate-host.ts windows-x64-msvc release/windows-x64-msvc
+          name: host-${{ matrix.id }}
+          path: release/${{ matrix.id }}
+      - run: bun run packages/release/scripts/validate-host.ts ${{ matrix.id }} release/${{ matrix.id }}
       - name: Install and remove the accepted Windows application
         timeout-minutes: 10
         shell: pwsh
-        run: ./packages/release/scripts/test-windows-installed.ps1 -Directory release/windows-x64-msvc -Version '${{ needs.matrix.outputs.version }}' -RequireSignature:([bool]::Parse('${{ inputs.windows_distribution }}'))
+        run: ./packages/release/scripts/test-windows-installed.ps1 -Directory release/${{ matrix.id }} -Version '${{ needs.matrix.outputs.version }}' -RequireSignature:([bool]::Parse('${{ inputs.windows_distribution }}'))
         env:
           MAGNITUDE_WINDOWS_PUBLISHER: ${{ vars.WINDOWS_SIGNING_PUBLISHER }}
 

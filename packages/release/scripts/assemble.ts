@@ -31,6 +31,7 @@ import {
   desktopUpdateArchive,
   hostById,
   linuxDesktopInstaller,
+  isWindowsHost,
   windowsDesktopInstaller,
   icnBaseArchive,
   releaseHosts,
@@ -98,7 +99,7 @@ const expectedArtifacts = new Map<string, string>([
     ...(host.id === "linux-arm64-gnu" || host.id === "linux-x64-gnu"
       ? linuxPackageFormats(host.id === "linux-arm64-gnu" ? "arm64" : "x64").map(format => [`desktop-${host.id}-${format}`, linuxDesktopInstaller(host.id as "linux-arm64-gnu" | "linux-x64-gnu", format, version, ACN_COORDINATION_REVISION)] as const)
       : []),
-    ...(host.id === "windows-x64-msvc" ? [[`desktop-${host.id}`, windowsDesktopInstaller(version)] as const] : []),
+    ...(isWindowsHost(host.id) ? [[`desktop-${host.id}`, windowsDesktopInstaller(host.id, version)] as const] : []),
   ]),
 ])
 
@@ -119,7 +120,7 @@ const validateLayout = async (
       if (JSON.stringify(await archiveListing(archive)) !== JSON.stringify(cliOnlyPayloadPaths(host))) throw new Error(`${artifact.id} has an invalid CLI-only payload layout`)
       return
     }
-    if (host === "windows-x64-msvc") {
+    if (host.startsWith("windows-")) {
       // Native Windows consumption validates the installer and its final payload.
       // Assembly only checks the container; a renamed arbitrary file is not an installer.
       const header = new Uint8Array(await Bun.file(archive).slice(0, 64).arrayBuffer())
@@ -152,7 +153,7 @@ const validateLayout = async (
   }
   const listing = await archiveListing(archive)
   const host = Option.getOrThrow(artifact.host)
-  const extension = host === "windows-x64-msvc" ? ".exe" : ""
+  const extension = host.startsWith("windows-") ? ".exe" : ""
   if (artifact.kind === "acn" && host.startsWith("darwin-")) {
     if (MACOS_REQUIRED_FILES.some((file) => !listing.includes(`${MACOS_APP_NAME}/${file}`)) ||
         listing.some((file) => !file.startsWith(`${MACOS_APP_NAME}/Contents/`) || file.split("/").some((part) => part === ".." || part === "." || part === ""))) {

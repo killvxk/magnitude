@@ -12,6 +12,7 @@ Magnitude measures your machine and recommends models that run well on it. Start
 | Apple Silicon Mac | Metal GPU acceleration |
 | Intel Mac | CPU |
 | Windows x64 | CPU, supported NVIDIA CUDA GPUs, or supported Vulkan GPUs |
+| Windows ARM64 | CPU, supported NVIDIA CUDA GPUs (CUDA 13.4 or newer driver), or supported Vulkan GPUs |
 | Linux x64 or ARM64 | CPU, supported NVIDIA CUDA GPUs, or supported Vulkan GPUs |
 
 See [macOS](/installation/macos), [Windows](/installation/windows), and [Linux](/installation/linux) for OS requirements and installers. In [Docker](/installation/docker), containers reach NVIDIA GPUs through the NVIDIA Container Toolkit and AMD and Intel GPUs through Vulkan. On any Mac, Docker runs containers in a Linux virtual machine that can't reach the Apple GPU, so the container runs models on the CPU; use the [macOS app](/installation/macos) for GPU speed.

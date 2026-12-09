@@ -8,6 +8,13 @@ export type HostId =
   | "linux-arm64-gnu"
   | "linux-x64-gnu"
   | "windows-x64-msvc"
+  | "windows-arm64-msvc"
+
+/** The Windows hosts, whose installers and payload directories name an architecture. */
+export type WindowsHostId = "windows-x64-msvc" | "windows-arm64-msvc"
+
+export const isWindowsHost = (host: HostId): host is WindowsHostId =>
+  host === "windows-x64-msvc" || host === "windows-arm64-msvc"
 
 export const MACOS_DEPLOYMENT_TARGET = "15.0" as const
 
@@ -60,6 +67,22 @@ const linuxNvrtc = (platform: "linux-x86_64" | "linux-sbsa", bytes: number, sha2
 }
 
 const windowsNvrtcRoot = `cuda_nvrtc-windows-x86_64-${NVRTC_VERSION}-archive`
+
+// NVIDIA publishes NVRTC for Windows on ARM64 only from CUDA 13.4, whose DLL names carry the
+// 13.x ABI. The backend's Windows ARM64 branch expects exactly this pair.
+const NVRTC_VERSION_ARM64 = "13.4.92"
+const windowsArm64NvrtcRoot = `cuda_nvrtc-windows-arm64-${NVRTC_VERSION_ARM64}-archive`
+const windowsArm64Nvrtc: NvrtcRedistributable = {
+  version: NVRTC_VERSION_ARM64,
+  url: `${NVRTC_REDISTRIBUTABLE}/windows-arm64/${windowsArm64NvrtcRoot}.zip`,
+  bytes: 317_900_832,
+  sha256: "fee31ad3a953e56a52015f29c237fb15bcd2ddc14676c1aec03a9384aa807383",
+  libraries: [
+    { member: `${windowsArm64NvrtcRoot}/bin/arm64/nvrtc64_130_0.dll`, name: "nvrtc64_130_0.dll" },
+    { member: `${windowsArm64NvrtcRoot}/bin/arm64/nvrtc-builtins64_134.dll`, name: "nvrtc-builtins64_134.dll" },
+  ],
+  license: { member: `${windowsArm64NvrtcRoot}/LICENSE`, name: NVRTC_LICENSE_NAME },
+}
 
 // This is product configuration, not a serialized registry or extension point.
 export const releaseHosts = [
@@ -120,6 +143,15 @@ export const releaseHosts = [
       license: { member: `${windowsNvrtcRoot}/LICENSE`, name: NVRTC_LICENSE_NAME },
     }),
   },
+  {
+    id: "windows-arm64-msvc",
+    runner: "windows-11-arm",
+    consumerRunner: "windows-11-arm",
+    bunTarget: "bun-windows-arm64",
+    rustTarget: "aarch64-pc-windows-msvc",
+    executableExtension: ".exe",
+    nvrtc: Option.some(windowsArm64Nvrtc),
+  },
 ] as const satisfies readonly ReleaseHost[]
 
 export const hostById = (id: HostId): ReleaseHost => {
@@ -142,7 +174,8 @@ export const cliArchive = (host: HostId) => `magnitude-cli-${host}.tar.gz`
 export const acnArchive = (host: HostId) => `magnitude-acn-${host}.tar.gz`
 export const desktopInstaller = (host: "darwin-arm64" | "darwin-x64") => `magnitude-desktop-${host}.dmg`
 export const desktopUpdateArchive = (host: "darwin-arm64" | "darwin-x64") => `magnitude-desktop-${host}.zip`
-export const windowsDesktopInstaller = (version: string) => `magnitude-desktop-windows-x64-${version}.exe`
+export const windowsDesktopInstaller = (host: WindowsHostId, version: string) =>
+  `magnitude-desktop-windows-${host === "windows-arm64-msvc" ? "arm64" : "x64"}-${version}.exe`
 export const linuxDesktopInstaller = (host: "linux-arm64-gnu" | "linux-x64-gnu", format: LinuxPackageFormat, version: string, revision: number) => {
   const arch = linuxPackageArchitecture(format, host === "linux-arm64-gnu" ? "arm64" : "x64")
   switch (format) {
@@ -156,7 +189,7 @@ export const cliOnlyArchive = (host: HostId) => `magnitude-cli-only-${host}.tar.
 
 /** Every file of a host's CLI-only payload, sorted. They sit directly at the archive root and run from one directory. */
 export const cliOnlyPayloadPaths = (host: HostId): readonly string[] => {
-  const windows = host === "windows-x64-msvc"
+  const windows = isWindowsHost(host)
   return [
     windows ? "magnitude.exe" : "magnitude",
     `${ACN_EXECUTABLE_NAME}${windows ? ".exe" : ""}`,
@@ -175,5 +208,6 @@ export const currentHost = (): HostId => {
   if (key === "linux-arm64") return "linux-arm64-gnu"
   if (key === "linux-x64") return "linux-x64-gnu"
   if (key === "win32-x64") return "windows-x64-msvc"
+  if (key === "win32-arm64") return "windows-arm64-msvc"
   throw new Error(`Unsupported release host ${key}`)
 }

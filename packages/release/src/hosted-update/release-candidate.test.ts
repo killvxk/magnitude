@@ -15,7 +15,12 @@ artifacts.push(Schema.decodeUnknownSync(ReleaseArtifactSchema)({
   filename: "magnitude-desktop-windows-x64-2.0.0.exe", bytes: 123, sha256: "b".repeat(64),
 }))
 const windows = artifacts.length - 1
-const hosts = ["darwin-arm64", "darwin-x64", "linux-arm64-gnu", "linux-x64-gnu", "windows-x64-msvc"] as const
+artifacts.push(Schema.decodeUnknownSync(ReleaseArtifactSchema)({
+  id: "desktop-windows-arm64-msvc", kind: "desktop", host: "windows-arm64-msvc",
+  filename: "magnitude-desktop-windows-arm64-2.0.0.exe", bytes: 123, sha256: "b".repeat(64),
+}))
+const windowsArm64 = artifacts.length - 1
+const hosts = ["darwin-arm64", "darwin-x64", "linux-arm64-gnu", "linux-x64-gnu", "windows-x64-msvc", "windows-arm64-msvc"] as const
 artifacts.push(...hosts.map(host => Schema.decodeUnknownSync(ReleaseArtifactSchema)({
   id: `cli-only-${host}`, kind: "desktop", host, filename: `magnitude-cli-only-${host}.tar.gz`, bytes: 123, sha256: "b".repeat(64),
 })))
@@ -24,13 +29,15 @@ const release = { version: "2.0.0", sourceCommit: commit, artifacts }
 describe("production desktop publication admission", () => {
   it("preserves exact accepted byte identities across Mac, Linux, and Windows transports", async () => {
     const result = await Effect.runPromise(hostedDesktopManifests(release, commit))
-    expect(result).toHaveLength(15)
-    expect(new Set(result.map(m => `${m.artifact.target.os}/${m.artifact.target.arch}/${m.artifact.target.package}`)).size).toBe(15)
+    expect(result).toHaveLength(17)
+    expect(new Set(result.map(m => `${m.artifact.target.os}/${m.artifact.target.arch}/${m.artifact.target.package}`)).size).toBe(17)
     expect(result[pacman]!.artifact.target).toEqual({ os: "linux", arch: "x64", package: "pacman" })
     expect(result[windows]!.artifact.target).toEqual({ os: "windows", arch: "x64", package: "windows-exe" })
+    expect(result[windowsArm64]!.artifact.target).toEqual({ os: "windows", arch: "arm64", package: "windows-exe" })
     expect(result[cliOnly("darwin-x64")]!.artifact.target).toEqual({ os: "darwin", arch: "x64", package: "cli-only" })
     expect(result[cliOnly("linux-arm64-gnu")]!.artifact.target).toEqual({ os: "linux", arch: "arm64", package: "cli-only" })
     expect(result[cliOnly("windows-x64-msvc")]!.artifact.target).toEqual({ os: "windows", arch: "x64", package: "cli-only" })
+    expect(result[cliOnly("windows-arm64-msvc")]!.artifact.target).toEqual({ os: "windows", arch: "arm64", package: "cli-only" })
     result.forEach((manifest, index) => expect(manifest.artifact).toMatchObject({ id: artifacts[index]!.id, bytes: 123, sha256: "b".repeat(64), filename: artifacts[index]!.filename }))
   })
   it.each([

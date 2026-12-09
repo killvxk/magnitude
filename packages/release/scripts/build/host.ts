@@ -24,7 +24,7 @@ import {
 import { tmpdir } from "node:os"
 import { basename, dirname, resolve } from "node:path"
 import { Effect, Option, Schedule, Schema } from "effect"
-import { IcnInstallationDeclaration } from "@magnitudedev/icn-protocol"
+import { IcnBinaryIdentity, IcnInstallationDeclaration } from "@magnitudedev/icn-protocol"
 import {
   type ReleaseArtifact,
 } from "../../src/contracts"
@@ -38,6 +38,7 @@ import {
   currentHost,
   hostById,
   icnBaseArchive,
+  isWindowsHost,
   type HostId,
   type ReleaseHost,
 } from "../../src/targets"
@@ -72,7 +73,7 @@ export const smokeHostArchives = async (
   icnArchivePath: string,
   icnArtifact: ReleaseArtifact,
   cliOnlyArchivePath: string,
-  options?: { readonly skipDesktopLifecycle?: boolean },
+  options?: { readonly skipDesktopLifecycle?: boolean; readonly cross?: boolean },
 ): Promise<void> => {
   const root = await mkdtemp(resolve(tmpdir(), `magnitude-${host.id}-`))
   try {
@@ -92,30 +93,33 @@ export const smokeHostArchives = async (
     ) as { readonly version?: string }
     const version = packageJson.version
     if (!version) throw new Error("CLI package has no version")
+    // A cross build links the target's executables but cannot run them on this host; only the
+    // archive layout and the PE metadata of a Windows payload are checked in that mode.
+    const executed = !options?.cross
     const extension = host.executableExtension
     if (
-      (await run([
+      executed && (await run([
         resolve(cliRoot, `bin/magnitude-cli${extension}`),
         "--version",
       ])).trim() !== version
     ) throw new Error(`${host.id} CLI archive returned the wrong version`)
     if (
-      (await run([
+      executed && (await run([
         resolve(acnRoot, acnExecutableRelativePath(host.id)),
         "version",
       ])).trim() !== version
     ) throw new Error(`${host.id} ACN archive returned the wrong version`)
     const cliOnlyFiles = (await readdir(cliOnlyRoot)).sort()
     if (JSON.stringify(cliOnlyFiles) !== JSON.stringify(cliOnlyPayloadPaths(host.id))) throw new Error(`${host.id} CLI-only archive has the wrong files`)
-    if ((await run([resolve(cliOnlyRoot, `magnitude${extension}`), "--version"])).trim() !== version) throw new Error(`${host.id} CLI-only CLI returned the wrong version`)
-    if ((await run([resolve(cliOnlyRoot, `${ACN_EXECUTABLE_NAME}${extension}`), "version"])).trim() !== version) throw new Error(`${host.id} CLI-only service returned the wrong version`)
+    if (executed && (await run([resolve(cliOnlyRoot, `magnitude${extension}`), "--version"])).trim() !== version) throw new Error(`${host.id} CLI-only CLI returned the wrong version`)
+    if (executed && (await run([resolve(cliOnlyRoot, `${ACN_EXECUTABLE_NAME}${extension}`), "version"])).trim() !== version) throw new Error(`${host.id} CLI-only service returned the wrong version`)
     if (
-      Number((await run([
+      executed && Number((await run([
         resolve(acnRoot, acnExecutableRelativePath(host.id)),
         "coordination-revision",
       ])).trim()) !== ACN_COORDINATION_REVISION
     ) throw new Error(`${host.id} ACN archive returned the wrong coordination revision`)
-    if (!(await run([
+    if (executed && !(await run([
       resolve(acnRoot, acnExecutableRelativePath(host.id)),
       "doctor",
     ])).includes("ripgrep")) {
@@ -129,8 +133,8 @@ export const smokeHostArchives = async (
       schemaVersion: 1,
       nativeBuild: Option.getOrThrow(icnArtifact.nativeBuild),
     })}\n`)
-    await smokeInstallation(declaration)
-    if (host.id.startsWith("darwin-")) {
+    if (executed) await smokeInstallation(declaration)
+    if (executed && host.id.startsWith("darwin-")) {
       await runAppleBuild(validateDesktopDistribution({
         image: resolve(dirname(acnArchivePath), desktopInstaller(Schema.decodeUnknownSync(Schema.Literal("darwin-arm64", "darwin-x64"))(host.id))),
         updateArchive: resolve(dirname(acnArchivePath), desktopUpdateArchive(Schema.decodeUnknownSync(Schema.Literal("darwin-arm64", "darwin-x64"))(host.id))),
@@ -147,14 +151,16 @@ export const smokeHostArchives = async (
       }
       if (signing.mode === "developer-id") await runAppleBuild(appleCommand("/usr/bin/xcrun", "stapler", "validate", app))
     }
-    if (host.id === "windows-x64-msvc") {
+    if (host.id.startsWith("windows-")) {
       const requireSigned = (await Effect.runPromise(windowsSigning)).mode === "artifact-signing"
+      const expectedArchitecture = host.id.includes("arm64") ? "arm64" : "x64"
       await verifyWindowsPeBinary(resolve(cliRoot, "bin/magnitude-cli.exe"), {
         requireSigned,
         requireEmbeddedSigned: requireSigned,
         requireVersionInfo: true,
         requireManifest: true,
         expectedOriginalFilename: "magnitude-cli.exe",
+        expectedArchitecture,
       })
       await verifyWindowsPeBinary(resolve(acnRoot, acnExecutableRelativePath(host.id)), {
         requireSigned,
@@ -162,23 +168,27 @@ export const smokeHostArchives = async (
         requireVersionInfo: true,
         requireManifest: true,
         expectedOriginalFilename: `${ACN_EXECUTABLE_NAME}.exe`,
+        expectedArchitecture,
       })
       await verifyWindowsPeBinary(resolve(cliOnlyRoot, "magnitude-launcher.exe"), {
         requireSigned,
         requireVersionInfo: true,
         requireManifest: true,
         expectedOriginalFilename: "magnitude-launcher.exe",
+        expectedArchitecture,
       })
       await verifyWindowsPeBinary(resolve(cliOnlyRoot, "desktop-host.node"), {
         requireSigned,
         requireVersionInfo: true,
         expectedOriginalFilename: "desktop-host.node",
+        expectedArchitecture,
       })
       await verifyWindowsPeBinary(resolve(icnRoot, inferenceExecutablePath(host)), {
         requireSigned,
         requireVersionInfo: true,
         requireManifest: true,
         expectedOriginalFilename: "magnitude-inference.exe",
+        expectedArchitecture,
       })
     }
   } finally {
@@ -208,17 +218,49 @@ export const inferenceArchiveSources = (
   return sources
 }
 
+/**
+ * The identity a cross build stamps on its inference artifact. The probe is the same source built
+ * for this host and run here; only the target triple differs from what the target's own binary
+ * would report, and the native build identity covers engine sources and kernels, not the CPU.
+ */
+const crossIdentity = async (host: ReleaseHost): Promise<IcnBinaryIdentity> => {
+  const file = process.env.MAGNITUDE_ICN_IDENTITY_JSON?.trim()
+  if (!file) {
+    throw new Error(
+      `A cross build of ${host.id} needs MAGNITUDE_ICN_IDENTITY_JSON naming the identity probe of this source`,
+    )
+  }
+  const parsed = await readFile(resolve(file), "utf8").then(
+    (text) => {
+      try {
+        return JSON.parse(text) as unknown
+      } catch (cause) {
+        throw new Error(`${file} is not JSON: ${String(cause)}`)
+      }
+    },
+    (cause) => {
+      throw new Error(`The identity probe of ${host.id} is unreadable: ${String(cause)}`)
+    },
+  )
+  const identity = Schema.decodeUnknownSync(IcnBinaryIdentity)(parsed)
+  return { ...identity, target: host.rustTarget }
+}
+
 export const parseHostBuildArgs = (argv: readonly string[]): {
   readonly hostId: HostId
   readonly catalogRoot: string
   readonly outputRoot: string
   readonly skipDesktopLifecycle: boolean
+  readonly cross: boolean
 } => {
   let skipDesktopLifecycle = false
+  let cross = false
   const positional: string[] = []
   for (const arg of argv) {
     if (arg === "--skip-desktop-lifecycle") {
       skipDesktopLifecycle = true
+    } else if (arg === "--cross") {
+      cross = true
     } else if (arg.startsWith("-")) {
       throw new Error(`Unknown host build flag: ${arg}`)
     } else {
@@ -231,6 +273,7 @@ export const parseHostBuildArgs = (argv: readonly string[]): {
     catalogRoot: resolve(positional[1] ?? "inference/target/catalog-inputs"),
     outputRoot: resolve(positional[2] ?? `release/${hostId}`),
     skipDesktopLifecycle,
+    cross,
   }
 }
 
@@ -238,9 +281,11 @@ export const buildHostArtifacts = async (
   hostId: HostId,
   catalogRoot: string,
   outputRoot: string,
-  options?: { readonly skipDesktopLifecycle?: boolean },
+  options?: { readonly skipDesktopLifecycle?: boolean; readonly cross?: boolean },
 ): Promise<void> => {
   const host = hostById(hostId)
+  // Resolved before compiling, so a missing or malformed probe fails before an hour of Cargo.
+  const identity = options?.cross ? await crossIdentity(host) : undefined
   // Resolved before compiling so a missing or malformed publisher identity fails immediately.
   const desktopEnvironment = await Effect.runPromise(desktopBuildEnvironment(host.id))
   if (host.id.startsWith("darwin-")) await runAppleBuild(verifyNotaryCredentials)
@@ -266,7 +311,7 @@ export const buildHostArtifacts = async (
   // Track A (Rust inference) and Track B (JS CLI -> ACN -> Desktop + OS packaging) have disjoint inputs
   // and build directories, so overlapping them hides JS/Desktop/notarization behind Cargo compilation.
   const inferenceTrack = (async () => {
-    const inference = await buildInferenceBinary({ host, profile: "release", diagnostics: "all" })
+    const inference = await buildInferenceBinary({ host, profile: "release", diagnostics: "all", identity })
     await verifyOwnedLoaderPaths({
       host: host.id,
       executable: inference.binary,
@@ -280,7 +325,7 @@ export const buildHostArtifacts = async (
     const icnNotary = host.id.startsWith("darwin-")
       ? await runAppleBuild(notarizeAppleUnit("inference", output, [inference.binary]))
       : Option.none()
-    const icnArtifact = host.id === "windows-x64-msvc"
+    const icnArtifact = host.id.startsWith("windows-")
       ? undefined
       : await buildArchive(
         icnArchivePath,
@@ -434,7 +479,8 @@ export const buildHostArtifacts = async (
       }
     }
 
-    if (host.id === "windows-x64-msvc") {
+    const windowsHost = isWindowsHost(host.id) ? host.id : undefined
+    if (windowsHost !== undefined) {
       // NVIDIA's NVRTC and Microsoft's CRT are redistributed unmodified.
       await Effect.runPromise(Effect.forEach([cli, acn], file => signWindowsCode(file), { discard: true }).pipe(Effect.provide(BunContext.layer)))
       const guard = resolve(output, ".desktop-build", "MagnitudeInstallGuard.dll")
@@ -443,11 +489,12 @@ export const buildHostArtifacts = async (
       const installer = await Effect.runPromise(Effect.gen(function* () {
         const applications = yield* buildDesktopApplication({
           service: acn, cli, outputDirectory: resolve(output, ".desktop-build", "application"),
-          version, revision: ACN_COORDINATION_REVISION, target: { platform: "win32", arch: "x64" },
+          version, revision: ACN_COORDINATION_REVISION,
+          target: { platform: "win32", arch: host.id.includes("arm64") ? "arm64" : "x64" },
         })
         if (applications.length !== 1) return yield* new DesktopBuildFailed({ message: "Desktop packaging did not produce exactly one Windows application" })
         return yield* buildWindowsDesktopInstaller({
-          app: applications[0]!, guard, makensis: "makensis.exe", version,
+          app: applications[0]!, guard, makensis: "makensis.exe", host: windowsHost, version,
           revision: ACN_COORDINATION_REVISION, output,
         })
       }).pipe(Effect.provide(BunContext.layer)))
@@ -497,7 +544,7 @@ export const buildHostArtifacts = async (
     icnArchivePath,
     icnArtifact,
     cliOnlyArchivePath,
-    { skipDesktopLifecycle: options?.skipDesktopLifecycle },
+    { skipDesktopLifecycle: options?.skipDesktopLifecycle, cross: options?.cross },
   )
   if (host.id.startsWith("darwin-")) {
     await runAppleBuild(writeAppleReceipt(
@@ -530,6 +577,6 @@ if (import.meta.main) {
     parsed.hostId,
     parsed.catalogRoot,
     parsed.outputRoot,
-    { skipDesktopLifecycle: parsed.skipDesktopLifecycle },
+    { skipDesktopLifecycle: parsed.skipDesktopLifecycle, cross: parsed.cross },
   )
 }

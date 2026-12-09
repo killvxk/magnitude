@@ -83,7 +83,7 @@ const run = Effect.gen(function* () {
       const guard = join(output, "MagnitudeInstallGuard.dll")
       yield* command(["pwsh", "-NoProfile", "-File", join(root, "packages/release/scripts/build/windows-installer.ps1"), "-Output", guard])
       const installer = yield* buildWindowsDesktopInstaller({ app, guard, makensis: yield* Config.string("MAGNITUDE_ACCEPTANCE_NSIS"),
-        version, revision: release.revision, output: join(output, "artifacts") })
+        host: "windows-x64-msvc", version, revision: release.revision, output: join(output, "artifacts") })
       yield* sign(installer.output)
       const artifact = { ...installer.artifact, bytes: Number((yield* fs.stat(installer.output)).size), sha256: yield* sha256File(installer.output) }
       yield* fs.writeFileString(join(output, "artifacts", `${artifact.id}.artifact.json`), yield* Schema.encode(Schema.parseJson(ReleaseArtifactSchema))(artifact))

@@ -14,6 +14,8 @@ export const verifyWindowsInstallationDownload = (options: {
   readonly channel?: string
   readonly version?: string
   readonly package: string
+  /** The architecture the offer was requested for: the build the running command is. */
+  readonly arch: string
   readonly publicKey: string
 }) => Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem
@@ -25,8 +27,9 @@ export const verifyWindowsInstallationDownload = (options: {
     ? { _tag: "Version", version: yield* Schema.decodeUnknown(Version)(options.version) }
     : { _tag: "Channel", channel: yield* Schema.decodeUnknown(InstallationChannel)(options.channel) }
   const windowsPackage = yield* Schema.decodeUnknown(WindowsInstallationPackage)(options.package)
+  const architecture = yield* Schema.decodeUnknown(Schema.Literal("x64", "arm64"))(options.arch)
   const key = yield* decodePublisherPublicKey(options.publicKey)
-  const offer = yield* verifyInstallationOffer(input, { os: "windows", arch: "x64", package: windowsPackage }, selector, new Map([["publisher", key]]))
+  const offer = yield* verifyInstallationOffer(input, { os: "windows", arch: architecture, package: windowsPackage }, selector, new Map([["publisher", key]]))
   const hash = yield* Effect.sync(() => createHash("sha256"))
   const size = yield* fs.stream(options.artifact).pipe(Stream.runFoldEffect(0, (count, chunk) => Effect.gen(function* () {
     if (count + chunk.length > offer.release.bytes) return yield* new ApplicationUpdateFailed({ message: "The installer size does not match its signed release." })

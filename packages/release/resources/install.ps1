@@ -21,6 +21,8 @@ $origin = '@MAGNITUDE_INSTALL_ORIGIN@'
 $publisher = '@MAGNITUDE_WINDOWS_PUBLISHER@'
 if ($env:OS -ne 'Windows_NT' -or -not [Environment]::Is64BitOperatingSystem) { throw 'This installer requires 64-bit Windows.' }
 if (-not $origin.StartsWith('https://') -or $publisher.StartsWith('@MAGNITUDE_')) { throw 'The installer has no publisher configuration.' }
+# A 64-bit PowerShell can run under x64 emulation on ARM64, so the outermost architecture decides.
+$Architecture = if ($env:PROCESSOR_ARCHITEW6432 -eq 'ARM64' -or $env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'arm64' } else { 'x64' }
 Add-Type -AssemblyName System.Net.Http
 $client = [Net.Http.HttpClient]::new()
 # Downloads end only when they stall; see Get-InstallerFile.
@@ -376,13 +378,13 @@ function Install-MagnitudeCli {
   }
   [Console]::Error.WriteLine('Installing the Magnitude CLI only (for servers and headless use). For the desktop app, press Ctrl-C and rerun with -Desktop:')
   [Console]::Error.WriteLine('  & ([scriptblock]::Create((irm https://magnitude.dev/install.ps1))) -Desktop')
-  [Console]::Error.WriteLine("`nInstalling the Magnitude CLI`nWindows $([char]0xb7) x64`n")
+  [Console]::Error.WriteLine("`nInstalling the Magnitude CLI`nWindows $([char]0xb7) $Architecture`n")
   $offerPath = Join-Path $scratch 'offer.json'
   # The landing server counts each request and answers with the publisher-signed offer.
   $selectorQuery = Get-InstallerQuery
   $checkLabel = if ($script:RequestedVersion) { "Checking release $script:RequestedVersion" } else { 'Checking latest release' }
   $checkedLabel = if ($script:RequestedVersion) { "Checked release $script:RequestedVersion" } else { 'Checked latest release' }
-  Get-InstallerFile "$origin/api/installer?os=windows&arch=x64&package=cli-only$selectorQuery&offer=1" $offerPath 16384 $checkLabel $checkedLabel
+  Get-InstallerFile "$origin/api/installer?os=windows&arch=$Architecture&package=cli-only$selectorQuery&offer=1" $offerPath 16384 $checkLabel $checkedLabel
   $offer = Get-Content -LiteralPath $offerPath -Raw | ConvertFrom-Json
   $resolvedVersion = [string]$offer.release.version
   if ($resolvedVersion.Length -gt 96 -or $resolvedVersion -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?(?:\+[A-Za-z0-9.-]+)?$') { throw 'Invalid application version.' }
@@ -459,11 +461,11 @@ function Install-MagnitudeDesktop {
   }
   $offerPath = Join-Path $scratch 'offer.json'
   # The landing server counts each request and answers with the publisher-signed offer.
-  [Console]::Error.WriteLine("`nInstalling Magnitude`nWindows $([char]0xb7) x64`n")
+  [Console]::Error.WriteLine("`nInstalling Magnitude`nWindows $([char]0xb7) $Architecture`n")
   $selectorQuery = Get-InstallerQuery
   $checkLabel = if ($script:RequestedVersion) { "Checking release $script:RequestedVersion" } else { 'Checking latest release' }
   $checkedLabel = if ($script:RequestedVersion) { "Checked release $script:RequestedVersion" } else { 'Checked latest release' }
-  Get-InstallerFile "$origin/api/installer?os=windows&arch=x64&package=windows-exe$selectorQuery&offer=1" $offerPath 16384 $checkLabel $checkedLabel
+  Get-InstallerFile "$origin/api/installer?os=windows&arch=$Architecture&package=windows-exe$selectorQuery&offer=1" $offerPath 16384 $checkLabel $checkedLabel
   $offer = Get-Content -LiteralPath $offerPath -Raw | ConvertFrom-Json
   $resolvedVersion = [string]$offer.release.version
   if ($resolvedVersion.Length -gt 96 -or $resolvedVersion -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?(?:\+[A-Za-z0-9.-]+)?$') { throw 'Invalid application version.' }
@@ -473,7 +475,7 @@ function Install-MagnitudeDesktop {
   if ($download -notmatch '^https://github\.com/magnitudedev/magnitude/releases/download/[^\s?#]+$') { throw 'Unexpected installer download location.' }
   $archive = Join-Path $scratch 'cli.tar.gz'
   $tag = [Uri]::EscapeDataString('@magnitudedev') + '/' + [Uri]::EscapeDataString('cli@' + $resolvedVersion)
-  Get-InstallerFile "https://github.com/magnitudedev/magnitude/releases/download/$tag/magnitude-cli-windows-x64-msvc.tar.gz" $archive 268435456 'Downloading installer helper' 'Downloaded installer helper'
+  Get-InstallerFile "https://github.com/magnitudedev/magnitude/releases/download/$tag/magnitude-cli-windows-$Architecture-msvc.tar.gz" $archive 268435456 'Downloading installer helper' 'Downloaded installer helper'
   # Extract only the expected command, then authenticate it before executing any bootstrap code.
   Invoke-InstallerProcess (Join-Path $env:SystemRoot 'System32\tar.exe') @('-xf', $archive, '-C', $scratch, 'bin/magnitude-cli.exe') 'Extracting installer helper' 'Extracted installer helper'
   $verifier = Join-Path $scratch 'bin\magnitude-cli.exe'
