@@ -5,6 +5,7 @@ import { generateKeyPairSync } from "node:crypto"
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, realpathSync, symlinkSync, rmSync, existsSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
+import { fileURLToPath } from "node:url"
 import { describe, expect, it } from "vitest"
 import { renderUnixInstallationScript, renderWindowsInstallationScript } from "./installation-scripts"
 
@@ -64,6 +65,22 @@ describe("installation script generation", () => {
     expect(script).toContain("$publisher = 'Publisher''s Name'")
     expect(script).not.toMatch(/@MAGNITUDE_[A-Z_]+@/)
   })
+  it("renders install.ps1 as pure ASCII without a UTF-8 BOM and rejects non-ASCII publishers", async () => {
+    const rawTemplate = readFileSync(fileURLToPath(new URL("../../resources/install.ps1", import.meta.url)))
+    expect(rawTemplate.subarray(0, 3).equals(Buffer.from([0xef, 0xbb, 0xbf]))).toBe(false)
+    for (const byte of rawTemplate) {
+      expect(byte).toBeLessThanOrEqual(0x7f)
+    }
+    const script = await Effect.runPromise(renderWindowsInstallationScript({ origin: "https://magnitude.dev", publisher: "Magnitude AI Inc." }).pipe(Effect.provide(NodeContext.layer)))
+    expect(script.startsWith("\uFEFF")).toBe(false)
+    expect(/^[\x00-\x7f]*$/.test(script)).toBe(true)
+    for (const badPublisher of ["\uFEFFMagnitude", "Magnitudé", "Magnitude\nInc"]) {
+      expect(await Effect.runPromise(
+        renderWindowsInstallationScript({ origin: "https://magnitude.dev", publisher: badPublisher })
+          .pipe(Effect.provide(NodeContext.layer), Effect.isFailure),
+      )).toBe(true)
+    }
+  })
   it("supports opt-in -Channel alpha and uses System32\\tar.exe in install.ps1", async () => {
     const script = await Effect.runPromise(renderWindowsInstallationScript({ origin: "https://magnitude.dev", publisher: "Magnitude" }).pipe(Effect.provide(NodeContext.layer)))
     expect(script).toContain("[ValidateSet('stable', 'alpha')]")
@@ -100,6 +117,24 @@ describe("installation script generation", () => {
     expect(script).toContain("Invoke-WithFileLockRetry { Move-Item -LiteralPath $script:Staging -Destination $target -ErrorAction Stop }")
     expect(script).toContain("Invoke-WithFileLockRetry { Remove-Item -LiteralPath $target -Recurse -Force -ErrorAction Stop }")
     expect(script).toContain("Stop any running Magnitude processes and run the installer again.")
+  })
+  it("passes --version=<ver> as a single argument to _verify-windows-installation for both CLI-only and desktop installs in install.ps1", async () => {
+    const script = await Effect.runPromise(renderWindowsInstallationScript({ origin: "https://magnitude.dev", publisher: "Magnitude" }).pipe(Effect.provide(NodeContext.layer)))
+    expect(script).toContain("function Get-VerifySelector")
+    expect(script).toContain('return @("--version=$($script:RequestedVersion)")')
+    expect(script).not.toMatch(/@\(\s*['"]--version['"]\s*,/)
+    expect(script.match(/\$verifySelector = @\(Get-VerifySelector\)/g)).toHaveLength(2)
+    expect(script).toContain("Invoke-InstallerProcess $staged (@('_verify-windows-installation', $offerPath, $archive) + $verifySelector + @('cli-only'))")
+    expect(script).toContain("Invoke-InstallerProcess $verifier (@('_verify-windows-installation', $offerPath, $installer) + $verifySelector)")
+  })
+  it("grants SYSTEM and Administrators full control alongside the current user on the protected launcher directory in install.ps1", async () => {
+    const script = await Effect.runPromise(renderWindowsInstallationScript({ origin: "https://magnitude.dev", publisher: "Magnitude" }).pipe(Effect.provide(NodeContext.layer)))
+    expect(script).toContain("[Security.Principal.WellKnownSidType]::LocalSystemSid")
+    expect(script).toContain("[Security.Principal.WellKnownSidType]::BuiltinAdministratorsSid")
+    expect(script).toContain("$security.SetAccessRuleProtection($true, $false)")
+    expect(script).toContain("FileSystemAccessRule($user, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow')")
+    expect(script).toContain("FileSystemAccessRule($system, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow')")
+    expect(script).toContain("FileSystemAccessRule($admins, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow')")
   })
   it("pins publisher configuration and emits valid shell syntax", async () => {
     const script = await Effect.runPromise(render())

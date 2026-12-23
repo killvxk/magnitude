@@ -479,6 +479,10 @@ impl LandedRecord {
                 conversion.piece(k, rows, from, stored, into).expect("a tier tensor's pieces convert")
             }
         }
+        // Drain per-core x86 write-combining buffers when `records` is backed
+        // by uncached `Contract::Upload` memory (e.g. Vulkan unified bank
+        // slabs) before any cross-core gate signal or map store.
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -1389,7 +1393,7 @@ mod tests {
         let mut host = HostRecords::new(
             1,
             1,
-            vec![(0, 2, Some(LandingMap::Tier(map_words.clone())))],
+            vec![(0, 2, Some(LandingMap::plain_tier(map_words.clone())))],
             Resolution::AfterStore,
             (0, 0),
             Arc::new(InboundTable::new(&[2])),
@@ -1479,7 +1483,7 @@ mod tests {
         let mut host = HostRecords::new(
             1,
             1,
-            vec![(0, 2, Some(LandingMap::Tier(map_words.clone())))],
+            vec![(0, 2, Some(LandingMap::plain_tier(map_words.clone())))],
             Resolution::AfterStore,
             (0, 0),
             Arc::new(InboundTable::new(&[2])),
@@ -1546,7 +1550,7 @@ mod tests {
         let mut host_fail = HostRecords::new(
             1,
             1,
-            vec![(0, 2, Some(LandingMap::Tier(map_fail.clone())))],
+            vec![(0, 2, Some(LandingMap::plain_tier(map_fail.clone())))],
             Resolution::AfterStore,
             (0, 0),
             Arc::new(InboundTable::new(&[2])),
@@ -1587,7 +1591,7 @@ mod tests {
         let mut host = HostRecords::new(
             1,
             1,
-            vec![(0, 2, Some(LandingMap::Tier(map.clone())))],
+            vec![(0, 2, Some(LandingMap::plain_tier(map.clone())))],
             Resolution::AfterStore,
             (0, 0),
             Arc::new(InboundTable::new(&[2])),
@@ -1764,7 +1768,7 @@ mod tests {
             let mut host = HostRecords::new(
                 1,
                 1,
-                vec![(0, 2, Some(LandingMap::Tier(map)))],
+                vec![(0, 2, Some(LandingMap::plain_tier(map)))],
                 Resolution::BeforeStamp,
                 (0, 0),
                 Arc::new(InboundTable::new(&[2])),

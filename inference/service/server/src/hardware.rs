@@ -110,16 +110,29 @@ impl HardwareInventory {
         };
         let mut snapshot = snapshot(&topology, &status, volumes, serving, extra_diagnostics)?;
         if let Some(resident) = resident {
-            merge_resident(&mut snapshot.device_memory, resident);
+            merge_resident(&mut snapshot.host_ram, &mut snapshot.device_memory, resident);
         }
         Ok(snapshot)
     }
 }
 
-/// A resident worker's readings of device memory, which only an opened
-/// executor knows; the OS reports host RAM and volumes to the sample.
-fn merge_resident(device_memory: &mut [HardwareDeviceMemory], resident: &MemoryObservation) {
+/// A resident worker's readings of device memory and reconciled host RAM:
+/// opened executors own device memory free bytes, and the worker's host ledger
+/// reconciles host RAM `physical_free_bytes` against its own unwired/lapsed
+/// resident pages so `magnitude hardware` never double-counts process pages
+/// inside OS inactive queues (#614).
+fn merge_resident(
+    host_ram: &mut HardwareHostRam,
+    device_memory: &mut [HardwareDeviceMemory],
+    resident: &MemoryObservation,
+) {
     for reading in &resident.stores {
+        if reading.store == seismic::StoreIdentity::HostRam {
+            if let Some(free) = reading.physical_free_bytes {
+                host_ram.current_free_bytes = free.min(host_ram.store.total_capacity_bytes);
+            }
+            continue;
+        }
         let id = store_identity_id(&reading.store);
         if let Some(memory) = device_memory
             .iter_mut()
@@ -495,6 +508,18 @@ mod tests {
             },
             current_free_bytes: None,
         };
+        let mut host_ram = HardwareHostRam {
+            store: HardwareStore {
+                id: store_identity_id(&StoreIdentity::HostRam),
+                total_capacity_bytes: 1024,
+                capacity_basis: HardwareReportedBy::MacOsMemsize,
+                allocation_capacity_bytes: 1024,
+                os_limited: false,
+                os_capacity_bytes: None,
+                configured_limit: None,
+            },
+            current_free_bytes: 99,
+        };
         let mut device_memory = vec![memory(&gpu), memory(&other)];
         let observation = MemoryObservation {
             census: AllocationCensus {
@@ -518,7 +543,8 @@ mod tests {
                 },
             ],
         };
-        merge_resident(&mut device_memory, &observation);
+        merge_resident(&mut host_ram, &mut device_memory, &observation);
+        assert_eq!(host_ram.current_free_bytes, 3);
         assert_eq!(device_memory[0].current_free_bytes, Some(7));
         assert_eq!(device_memory[1].current_free_bytes, None);
     }
@@ -635,6 +661,58 @@ mod tests {
         assert_eq!(
             reported_by(ReportedBy::DxgiNonLocalBudget),
             HardwareReportedBy::DxgiDedicatedMemory
+        );
+    }
+
+    #[test]
+    fn floor_disqualified_vulkan_gpu_reports_unavailable_and_selects_host_cpu() {
+        let mut reports = seismic::fixtures::ryzen_7530u_windows();
+        let reason = "compute_numerics probe failed on AMD Radeon Graphics (RADV RENOIR) (Mesa 26.2.4, 64 lanes): gemv bfly row 0: got -1.1972498e4, expected -3.6859227e1 (32 mismatches)";
+        reports.vulkan[0].floor = Err(reason.to_owned());
+        let topology = seismic::fixtures::topology(&reports);
+        let serving = ServingDevice::select_with_topology(&topology, None)
+            .expect("automatic selection falls back to host-cpu");
+        assert_eq!(serving.selector(), seismic::ExecutorSelector::HostCpu);
+
+        let status = Status {
+            sample: seismic::Sample {
+                taken: std::time::SystemTime::now(),
+                host: seismic::host_sample(),
+                volumes: topology
+                    .stores()
+                    .iter()
+                    .filter(|store| matches!(store.kind(), StoreKind::Volume(_)))
+                    .map(|store| (store.id(), Ok(store.capacity())))
+                    .collect(),
+                executors: topology
+                    .executors()
+                    .iter()
+                    .map(seismic::Executor::id)
+                    .collect(),
+                grants: Vec::new(),
+                memory_limits: seismic::MemoryLimits::default(),
+            },
+            runtime: RuntimeStatus::default(),
+        };
+        let volumes = ServedVolumes::new(Arc::new(VolumeReserves::new(None)));
+        let observed = snapshot(&topology, &status, &volumes, &serving, &[])
+            .expect("hardware snapshot succeeds");
+        assert_eq!(observed.selected_executor.as_str(), "host-cpu");
+        assert_eq!(
+            observed.selected_executors,
+            vec![HardwareDeviceId::new("host-cpu")]
+        );
+        let gpu_exec = observed
+            .physical_devices
+            .iter()
+            .flat_map(|physical| &physical.executors)
+            .find(|executor| executor.backend == ExecutionBackend::Vulkan)
+            .expect("disqualified Vulkan GPU remains listed in hardware snapshot");
+        assert_eq!(
+            gpu_exec.availability,
+            HardwareExecutorAvailability::Unavailable {
+                reason: reason.to_owned(),
+            }
         );
     }
 }

@@ -20,7 +20,7 @@ pub use family::Gemma4Family;
 pub use projector::describe_projector;
 
 use magnitude_artifacts::{
-    gguf::{Directory, Value},
+    gguf::{Directory, Encoding, Value},
     Package, PackageIdentity,
 };
 use magnitude_family_common::{rotary, HeaderError, Metadata, Tensors};
@@ -33,7 +33,7 @@ use magnitude_family_contracts::{
     ProjectedRows, RowProducer, RowRounding, TokenDomain,
     Operator, OutputForm, OutputProjection, PerLayerEntry, PerLayerInput,
     QueryKeys, QueryProjection, ResidualForm, RmsNorm, Rotary,
-    RouteNormalization, RoutedFfn, Router, RouterInput,
+    RouteNormalization, RoutedFfn, Router, RouterBiasSpace, RouterInput,
     ScoreFunction, Sublayer, SublayerIndex,
     UnweightedRms, ValueNorm, ValueSource, WeightDescriptor,
 };
@@ -527,22 +527,32 @@ fn dense(b: &mut Tensors, p: &str, hidden: u64, intermediate: u64) -> Result<Ope
 
 /// The routed experts of the layer at `p`: a softmax router over
 /// `RMS(residual)·scale/√D` choosing the top experts with renormalized
-/// weights, each expert's fused gate‖up split by rows, and a per-expert output
-/// scale.
+/// weights, each expert's gate and up (stored fused as gate‖up, split by
+/// rows, or as two stacks), and a per-expert output scale.
 fn routed(b: &mut Tensors, shape: &Shape, p: &str, experts: &Experts) -> Result<Operator, Error> {
     let hidden = shape.hidden;
     let fused = format!("{p}ffn_gate_up_exps.weight");
-    let fused_shape = [experts.count, product(&[2, experts.intermediate])?, hidden];
-    let fused = b.bind(&fused, &fused_shape)?;
+    let (gate, up) = if b.contains(&fused) {
+        let fused_shape = [experts.count, product(&[2, experts.intermediate])?, hidden];
+        let fused = b.bind(&fused, &fused_shape)?;
+        let rows = |start| {
+            fused
+                .slice_rows(start, experts.intermediate)
+                .map_err(|error| Error::invalid(error.to_string()))
+        };
+        (rows(0)?, rows(experts.intermediate)?)
+    } else {
+        let stacked = [experts.count, experts.intermediate, hidden];
+        (
+            b.bind(&format!("{p}ffn_gate_exps.weight"), &stacked)?,
+            b.bind(&format!("{p}ffn_up_exps.weight"), &stacked)?,
+        )
+    };
     let expert_up = FeedForwardUp::Gated {
         activation: ActivationFunction::GeluTanh,
         limit: None,
-        gate: fused
-            .slice_rows(0, experts.intermediate)
-            .map_err(|error| Error::invalid(error.to_string()))?,
-        up: fused
-            .slice_rows(experts.intermediate, experts.intermediate)
-            .map_err(|error| Error::invalid(error.to_string()))?,
+        gate,
+        up,
     };
     // Bind architectural `.scale` tensors before their `.weight` counterparts
     // so `Tensors::companion_scale` treats them as model parameters rather than
@@ -554,7 +564,21 @@ fn routed(b: &mut Tensors, shape: &Shape, p: &str, experts: &Experts) -> Result<
             factor: 1.0 / (hidden as f64).sqrt(),
         }],
     )?;
-    let expert_scale = b.bind(&format!("{p}ffn_down_exps.scale"), &[experts.count])?;
+    let down = format!("{p}ffn_down_exps.weight");
+    let down_scale = format!("{p}ffn_down_exps.scale");
+    let expert_scale = match b.encoding(&down)? {
+        Encoding::Nvfp4 => None,
+        _ => Some(b.bind(&down_scale, &[experts.count])?),
+    };
+    let expert_down = b.bind(&down, &[experts.count, hidden, experts.intermediate])?;
+    if expert_scale.is_none()
+        && !expert_down
+            .transforms
+            .iter()
+            .any(|t| matches!(t, ImportTransform::ScaleByTensor { .. }))
+    {
+        return Err(HeaderError::MissingWeight(down_scale).into());
+    }
     Ok(Operator::RoutedFfn(Box::new(RoutedFfn {
         experts: experts.count,
         selected: experts.selected,
@@ -563,7 +587,10 @@ fn routed(b: &mut Tensors, shape: &Shape, p: &str, experts: &Experts) -> Result<
             weight: b.bind(&format!("{p}ffn_gate_inp.weight"), &[experts.count, hidden])?,
             input: RouterInput::Residual(shape.rms(router_input)),
             score: ScoreFunction::Softmax,
-            selection: ExpertSelection::TopK { bias: None },
+            selection: ExpertSelection::TopK {
+                bias: None,
+                bias_space: RouterBiasSpace::Score,
+            },
             media_bias: None,
             // The released router divides the selected probabilities by
             // their plain sum.
@@ -571,14 +598,125 @@ fn routed(b: &mut Tensors, shape: &Shape, p: &str, experts: &Experts) -> Result<
             scale: 1.0,
         },
         expert_up,
-        expert_down: b.bind(
-            &format!("{p}ffn_down_exps.weight"),
-            &[experts.count, hidden, experts.intermediate],
-        )?,
-        expert_scale: Some(expert_scale),
+        expert_down,
+        expert_scale,
         expert_output_norm: None,
         input_basis: None,
         latent: None,
         shared: None,
+        routed_input: None,
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use magnitude_artifacts::gguf::{ByteOrder, TensorDescriptor};
+
+    fn nvfp4_routed_directory(include_down_scale: bool) -> Directory {
+        let mut tensors = vec![
+            TensorDescriptor {
+                name: "blk.0.ffn_gate_exps.weight".into(),
+                shape: vec![4, 16, 32],
+                encoding: Encoding::Nvfp4,
+                offset: 0,
+                nbytes: 0,
+            },
+            TensorDescriptor {
+                name: "blk.0.ffn_gate_exps.scale".into(),
+                shape: vec![4],
+                encoding: Encoding::F32,
+                offset: 0,
+                nbytes: 0,
+            },
+            TensorDescriptor {
+                name: "blk.0.ffn_up_exps.weight".into(),
+                shape: vec![4, 16, 32],
+                encoding: Encoding::Nvfp4,
+                offset: 0,
+                nbytes: 0,
+            },
+            TensorDescriptor {
+                name: "blk.0.ffn_up_exps.scale".into(),
+                shape: vec![4],
+                encoding: Encoding::F32,
+                offset: 0,
+                nbytes: 0,
+            },
+            TensorDescriptor {
+                name: "blk.0.ffn_gate_inp.scale".into(),
+                shape: vec![32],
+                encoding: Encoding::F32,
+                offset: 0,
+                nbytes: 0,
+            },
+            TensorDescriptor {
+                name: "blk.0.ffn_gate_inp.weight".into(),
+                shape: vec![4, 32],
+                encoding: Encoding::F32,
+                offset: 0,
+                nbytes: 0,
+            },
+            TensorDescriptor {
+                name: "blk.0.ffn_down_exps.weight".into(),
+                shape: vec![4, 32, 16],
+                encoding: Encoding::Nvfp4,
+                offset: 0,
+                nbytes: 0,
+            },
+        ];
+        if include_down_scale {
+            tensors.push(TensorDescriptor {
+                name: "blk.0.ffn_down_exps.scale".into(),
+                shape: vec![4],
+                encoding: Encoding::F32,
+                offset: 0,
+                nbytes: 0,
+            });
+        }
+        Directory {
+            version: 3,
+            byte_order: ByteOrder::Little,
+            alignment: 32,
+            data_offset: 0,
+            metadata: Vec::new(),
+            tensors,
+        }
+    }
+
+    #[test]
+    fn nvfp4_routed_requires_down_exps_scale() {
+        let shape = Shape {
+            hidden: 32,
+            heads: 2,
+            epsilon: 1e-6,
+        };
+        let experts = Experts {
+            count: 4,
+            selected: 2,
+            intermediate: 16,
+        };
+
+        let valid = nvfp4_routed_directory(true);
+        let meta = Metadata::new(&valid, ARCHITECTURE);
+        let mut tensors = Tensors::new(&meta).unwrap();
+        let Operator::RoutedFfn(op) = routed(&mut tensors, &shape, "blk.0.", &experts).unwrap() else {
+            panic!("expected RoutedFfn");
+        };
+        assert!(op.expert_scale.is_none());
+        assert!(matches!(
+            op.expert_down.transforms.as_slice(),
+            [ImportTransform::ScaleByTensor { tensor, .. }] if tensor == "blk.0.ffn_down_exps.scale"
+        ));
+        tensors.finish().unwrap();
+
+        let missing = nvfp4_routed_directory(false);
+        let meta = Metadata::new(&missing, ARCHITECTURE);
+        let mut tensors = Tensors::new(&meta).unwrap();
+        let err = routed(&mut tensors, &shape, "blk.0.", &experts).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "missing weight \"blk.0.ffn_down_exps.scale\""
+        );
+    }
 }

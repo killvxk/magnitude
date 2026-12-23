@@ -22,6 +22,7 @@ use magnitude_service_server::allocator;
 use magnitude_service_server::build_identity;
 use magnitude_service_server::configurations::LoadBounds;
 use magnitude_service_server::machine_budget::{Duty, MachineBudget};
+use magnitude_service_server::priority;
 use magnitude_service_server::residency::worker::run_inference_worker;
 use magnitude_service_server::store_runtime::{StoreRuntimeConfig, SwappableRuntime};
 use magnitude_service_server::worker_process::{self, WorkerLauncher};
@@ -68,6 +69,21 @@ impl std::str::FromStr for ModelIdleTimeoutArg {
             .parse::<std::num::NonZeroU16>()
             .map_err(|_| format!("expected 1..=65535, 0, or \"never\", got \"{raw}\""))?;
         Ok(Self(Some(parsed)))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum WorkerDutyArg {
+    Serving,
+    Background,
+}
+
+impl From<WorkerDutyArg> for Duty {
+    fn from(value: WorkerDutyArg) -> Self {
+        match value {
+            WorkerDutyArg::Serving => Duty::Serving,
+            WorkerDutyArg::Background => Duty::Background,
+        }
     }
 }
 
@@ -130,6 +146,10 @@ enum Command {
         /// The threads the worker may run at once: its share of the machine.
         #[arg(long)]
         threads: std::num::NonZeroUsize,
+        /// Scheduling duty of this worker: serving runs at normal priority; background jobs run
+        /// at reduced priority.
+        #[arg(long, value_enum, default_value_t = WorkerDutyArg::Serving)]
+        duty: WorkerDutyArg,
     },
 }
 
@@ -142,6 +162,20 @@ fn main() -> anyhow::Result<()> {
             let cli = Cli::parse();
             if uses_service_heap_policy(&cli.command) {
                 allocator::configure();
+                // Cap third-party rayon global thread pools (e.g. `tokenizers`) inside `serve`
+                // so tokenizer/header processing never wakes `nproc` threads on high-core CPUs.
+                // SAFETY: setup runs on the OS main thread before any other thread starts.
+                unsafe {
+                    std::env::set_var(
+                        "RAYON_NUM_THREADS",
+                        MachineBudget::host()
+                            .service_split()
+                            .pool_share
+                            .get()
+                            .to_string(),
+                    );
+                }
+                priority::configure_service();
             }
             cli.command
         },
@@ -163,16 +197,22 @@ fn serve(command: Command) -> anyhow::Result<()> {
         // The engine worker speaks framed IPC over stdin and its dedicated inherited write pipe
         // (stdout is redirected to stderr at spawn time). It exports no telemetry and runs no
         // async runtime of the service's; diagnostics go to stderr, which the service records.
-        Command::InferenceWorker { threads } => {
+        Command::InferenceWorker { threads, duty } => {
+            priority::configure_worker(duty.into());
             worker_process::install_parent_watchdog()?;
             telemetry::init_worker()?;
             run_inference_worker(threads)
         }
         command => {
             if uses_service_heap_policy(&command) {
+                priority::apply_current_thread_background();
                 // The service's own pools (catalog assessment, inventory scans, the engine's
                 // auxiliary pools it opens) are background work beside a serving worker.
-                seismic::threads::set_share(MachineBudget::host().share(Duty::Background).get());
+                // Use `service_split().pool_share` so concurrent blocking assessments plus
+                // `seismic-pool` helpers stay strictly within `Duty::Background`.
+                seismic::threads::set_share(
+                    MachineBudget::host().service_split().pool_share.get(),
+                );
             }
             seismic_threads_tokio::runtime()
                 .context("failed to start the service runtime")?
@@ -181,7 +221,7 @@ fn serve(command: Command) -> anyhow::Result<()> {
     }
 }
 
-const RUNTIME_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const RUNTIME_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(12);
 
 async fn shutdown_with_deadline(
     shutdown: impl std::future::Future<Output = ()>,
@@ -570,8 +610,32 @@ mod tests {
             "--threads",
             "8",
         ])
-        .expect("inference-worker parses");
+        .expect("inference-worker parses with default serving duty");
         assert!(!uses_service_heap_policy(&worker.command));
+        assert!(matches!(
+            worker.command,
+            Command::InferenceWorker {
+                duty: WorkerDutyArg::Serving,
+                ..
+            }
+        ));
+
+        let bg_worker = Cli::try_parse_from([
+            env!("CARGO_BIN_NAME"),
+            "inference-worker",
+            "--threads",
+            "4",
+            "--duty",
+            "background",
+        ])
+        .expect("inference-worker parses with explicit background duty");
+        assert!(matches!(
+            bg_worker.command,
+            Command::InferenceWorker {
+                duty: WorkerDutyArg::Background,
+                ..
+            }
+        ));
 
         let doctor = Cli::try_parse_from([env!("CARGO_BIN_NAME"), "doctor"]).expect("doctor parses");
         assert!(!uses_service_heap_policy(&doctor.command));
@@ -599,5 +663,304 @@ mod tests {
         .await;
         assert!(!completed);
         assert_eq!(started.elapsed(), RUNTIME_SHUTDOWN_TIMEOUT);
+    }
+
+    #[tokio::test]
+    async fn graceful_shutdown_does_not_deadlock_on_inflight_model_load_or_sse() {
+        use futures_util::future::BoxFuture;
+        use futures_util::stream::BoxStream;
+        use magnitude_service_api::ModelInstanceController;
+        use magnitude_service_contracts::InventoryError;
+        use magnitude_service_contracts::models::{
+            DrafterPruning, ExploreCatalog, ExploreResponse, LocalModelRemoval, LocalModels,
+            LocalModelsConfiguration, LocalModelsResponse, ModelAssessmentDomainSnapshot,
+            ModelAssessments, ModelAssessmentsInvalidation, ModelAssessmentsSnapshot,
+            ModelDomainInvalidation, ModelDownload, ModelDownloadId, ModelDownloads,
+            ModelDownloadsInvalidation, ModelDownloadsResponse, ModelId, ModelInstance,
+            ModelInstanceId, ModelInstancesInvalidation, ModelInstancesSnapshot, ModelLoadPlan,
+            StartModelDownloadRequest, StartModelDownloadResponse,
+        };
+        use magnitude_serving::{
+            BoundInvocation, HostChat, LoadProgress, ModelLookup, ModelUnavailable, ServedModels,
+            Serving, ServingError,
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        struct DropNotify(Arc<tokio::sync::Notify>);
+        impl Drop for DropNotify {
+            fn drop(&mut self) {
+                self.0.notify_one();
+            }
+        }
+
+        struct BlockingController {
+            started: Arc<tokio::sync::Notify>,
+            dropped: Arc<tokio::sync::Notify>,
+        }
+
+        impl ModelInstanceController for BlockingController {
+            fn preview_load(
+                &self,
+                _model_id: String,
+            ) -> BoxFuture<'_, Result<ModelLoadPlan, InventoryError>> {
+                Box::pin(std::future::pending())
+            }
+
+            fn ensure_resident(
+                &self,
+                _model_id: String,
+            ) -> BoxFuture<'_, Result<ModelInstance, InventoryError>> {
+                let started = Arc::clone(&self.started);
+                let dropped = Arc::clone(&self.dropped);
+                Box::pin(async move {
+                    let _guard = DropNotify(dropped);
+                    started.notify_one();
+                    std::future::pending().await
+                })
+            }
+
+            fn stop_instance(
+                &self,
+                _instance_id: ModelInstanceId,
+            ) -> BoxFuture<'_, Result<(), InventoryError>> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn instances(&self) -> BoxFuture<'_, Result<ModelInstancesSnapshot, InventoryError>> {
+                Box::pin(async {
+                    Ok(ModelInstancesSnapshot {
+                        revision: 0,
+                        instances: Vec::new(),
+                    })
+                })
+            }
+
+            fn watch_instances(&self) -> BoxStream<'static, ModelInstancesInvalidation> {
+                Box::pin(futures_util::stream::pending())
+            }
+        }
+
+        struct NoModels;
+        impl ServedModels for NoModels {
+            fn invoke(
+                &self,
+                model: Option<&str>,
+                _progress: Option<LoadProgress>,
+            ) -> BoxFuture<'_, Result<BoundInvocation, ServingError>> {
+                let model = model.unwrap_or_default().to_owned();
+                Box::pin(async move { Err(ServingError::Model(ModelUnavailable::NotFound(model))) })
+            }
+
+            fn host(
+                &self,
+                lookup: ModelLookup<'_>,
+            ) -> BoxFuture<'_, Result<Arc<dyn HostChat>, ServingError>> {
+                let model = match lookup {
+                    ModelLookup::Inference(model) => model.unwrap_or_default().to_owned(),
+                    ModelLookup::Exact(model) => model.to_owned(),
+                };
+                Box::pin(async move { Err(ServingError::Model(ModelUnavailable::NotFound(model))) })
+            }
+        }
+
+        struct PendingEvents;
+        impl ExploreCatalog for PendingEvents {
+            fn explore(&self) -> BoxFuture<'_, Result<ExploreResponse, InventoryError>> {
+                Box::pin(std::future::pending())
+            }
+        }
+        impl LocalModels for PendingEvents {
+            fn configuration(
+                &self,
+            ) -> BoxFuture<'_, Result<LocalModelsConfiguration, InventoryError>> {
+                Box::pin(std::future::pending())
+            }
+            fn configure(
+                &self,
+                _configuration: LocalModelsConfiguration,
+            ) -> BoxFuture<'_, Result<LocalModelsConfiguration, InventoryError>> {
+                Box::pin(std::future::pending())
+            }
+            fn list_local(&self) -> BoxFuture<'_, Result<LocalModelsResponse, InventoryError>> {
+                Box::pin(std::future::pending())
+            }
+            fn refresh_local(&self) -> BoxFuture<'_, Result<LocalModelsResponse, InventoryError>> {
+                Box::pin(std::future::pending())
+            }
+            fn remove_local(
+                &self,
+                _model_id: &ModelId,
+            ) -> BoxFuture<'_, Result<LocalModelRemoval, InventoryError>> {
+                Box::pin(std::future::pending())
+            }
+            fn prune_drafters(&self) -> BoxFuture<'_, Result<DrafterPruning, InventoryError>> {
+                Box::pin(std::future::pending())
+            }
+            fn watch_local(&self) -> BoxStream<'static, ModelDomainInvalidation> {
+                Box::pin(futures_util::stream::pending())
+            }
+        }
+        impl ModelDownloads for PendingEvents {
+            fn start(
+                &self,
+                _request: StartModelDownloadRequest,
+            ) -> BoxFuture<'_, Result<StartModelDownloadResponse, InventoryError>> {
+                Box::pin(std::future::pending())
+            }
+            fn list(&self) -> BoxFuture<'_, Result<ModelDownloadsResponse, InventoryError>> {
+                Box::pin(std::future::pending())
+            }
+            fn cancel(
+                &self,
+                _id: &ModelDownloadId,
+            ) -> BoxFuture<'_, Result<ModelDownload, InventoryError>> {
+                Box::pin(std::future::pending())
+            }
+            fn acknowledge_failure(
+                &self,
+                _id: &ModelDownloadId,
+            ) -> BoxFuture<'_, Result<ModelDownload, InventoryError>> {
+                Box::pin(std::future::pending())
+            }
+            fn watch(&self) -> BoxStream<'static, ModelDownloadsInvalidation> {
+                Box::pin(futures_util::stream::pending())
+            }
+        }
+        impl ModelAssessments for PendingEvents {
+            fn snapshot(&self) -> BoxFuture<'_, Result<ModelAssessmentsSnapshot, InventoryError>> {
+                Box::pin(async {
+                    Ok(ModelAssessmentsSnapshot {
+                        revision: 0,
+                        environment_id:
+                            magnitude_service_contracts::models::AssessmentEnvironmentId(
+                                "test".to_owned(),
+                            ),
+                        models: ModelAssessmentDomainSnapshot::Pending { source_revision: 0 },
+                        measurement:
+                            magnitude_service_contracts::models::MeasurementState::Measured,
+                    })
+                })
+            }
+            fn watch(&self) -> BoxStream<'static, ModelAssessmentsInvalidation> {
+                Box::pin(futures_util::stream::pending())
+            }
+        }
+
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let (signal_tx, signal_rx) = tokio::sync::oneshot::channel::<()>();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let dropped = Arc::new(tokio::sync::Notify::new());
+        let events = Arc::new(PendingEvents);
+        let state = AppState::new()
+            .with_shutdown(shutdown_rx.clone())
+            .with_model_controller(Arc::new(BlockingController {
+                started: Arc::clone(&started),
+                dropped: Arc::clone(&dropped),
+            }))
+            .with_model_domains(events.clone(), events.clone())
+            .with_model_downloads(events.clone())
+            .with_model_assessments(events);
+        let serving = Serving::new(Arc::new(NoModels)).with_shutdown(shutdown_rx);
+        let router = app(state, serving);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router)
+                .with_graceful_shutdown(async move {
+                    let _ = signal_rx.await;
+                    shutdown_tx.send_replace(true);
+                })
+                .await
+        });
+
+        let started_wait = started.notified();
+        let dropped_wait = dropped.notified();
+
+        // Connection 1: in-flight POST /api/v1/instances blocked in ensure_resident.
+        let mut load_stream = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("connect load client");
+        let payload = r#"{"modelId":"hf:test/model/model-q4_k_m.gguf"}"#;
+        let load_req = format!(
+            "POST /api/v1/instances HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
+            payload.len()
+        );
+        load_stream
+            .write_all(load_req.as_bytes())
+            .await
+            .expect("write load request");
+
+        // Connection 2: long-lived SSE GET /api/v1/events.
+        let mut sse_stream = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("connect sse client");
+        let sse_req = format!("GET /api/v1/events HTTP/1.1\r\nHost: {addr}\r\n\r\n");
+        sse_stream
+            .write_all(sse_req.as_bytes())
+            .await
+            .expect("write sse request");
+
+        // Wait until the SSE response headers arrive and ensure_resident is in flight.
+        let mut sse_headers = vec![0_u8; 512];
+        let n = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            sse_stream.read(&mut sse_headers),
+        )
+        .await
+        .expect("SSE headers must arrive")
+        .expect("read SSE headers");
+        assert!(
+            String::from_utf8_lossy(&sse_headers[..n]).starts_with("HTTP/1.1 200 OK"),
+            "unexpected SSE response: {}",
+            String::from_utf8_lossy(&sse_headers[..n])
+        );
+        tokio::time::timeout(std::time::Duration::from_millis(500), started_wait)
+            .await
+            .expect("ensure_resident must start");
+
+        // Trigger graceful shutdown just like SIGTERM in main().
+        signal_tx.send(()).expect("trigger shutdown");
+
+        // Both HTTP connections and axum::serve itself must complete promptly (<500ms).
+        let mut load_resp = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            load_stream.read_to_end(&mut load_resp),
+        )
+        .await
+        .expect("POST /api/v1/instances must receive 503 promptly")
+        .expect("read load response");
+        let load_text = String::from_utf8_lossy(&load_resp);
+        assert!(
+            load_text.starts_with("HTTP/1.1 503 Service Unavailable"),
+            "unexpected load response: {load_text}"
+        );
+        assert!(
+            load_text.contains("server_shutting_down"),
+            "expected server_shutting_down body: {load_text}"
+        );
+
+        let mut sse_rest = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            sse_stream.read_to_end(&mut sse_rest),
+        )
+        .await
+        .expect("SSE stream must reach EOF promptly on shutdown")
+        .expect("read SSE tail");
+
+        tokio::time::timeout(std::time::Duration::from_millis(500), dropped_wait)
+            .await
+            .expect("ensure_resident future must be dropped");
+
+        tokio::time::timeout(std::time::Duration::from_millis(500), server)
+            .await
+            .expect("axum::serve graceful shutdown must finish promptly")
+            .expect("server task must not panic")
+            .expect("axum::serve must return Ok");
     }
 }

@@ -6,7 +6,8 @@ use std::process::Command;
 
 use anyhow::Context;
 
-use crate::machine_budget::ThreadShare;
+use crate::machine_budget::{Duty, ThreadShare};
+use crate::priority;
 
 /// The private subcommands the service executable runs as a contained child.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,22 +120,29 @@ impl WorkerLauncher {
     }
 
     /// The role command, run on `threads` (the child's share of the machine, its
-    /// `--threads`), with parent-lifetime protection and child telemetry disabled; the caller
-    /// appends the role's own arguments.
-    pub fn command(&self, role: WorkerRole, threads: ThreadShare) -> anyhow::Result<Command> {
+    /// `--threads`) for `duty`, with parent-lifetime protection and child telemetry disabled;
+    /// the caller appends the role's own arguments.
+    pub fn command(&self, role: WorkerRole, duty: Duty, threads: ThreadShare) -> anyhow::Result<Command> {
         let mut command = Command::new(&self.executable);
-        configure_parent_lifetime(&mut command)?;
+        configure_parent_lifetime(&mut command, duty)?;
+        let duty_arg = match duty {
+            Duty::Serving => "serving",
+            Duty::Background => "background",
+        };
         command
             .arg(role.subcommand())
             .arg("--threads")
             .arg(threads.get().to_string())
+            .arg("--duty")
+            .arg(duty_arg)
             .env("MAGNITUDE_OTEL", "0")
             // The engine's own reports stay on the stream the service keeps.
             .env("RUST_LOG", "error,magnitude_engine=info,magnitude_executor=info,magnitude_generation=info,magnitude_scheduler=info,seismic_vulkan=warn")
             .env_remove("MAGNITUDE_OTEL_ENDPOINT")
             .env_remove("OTEL_EXPORTER_OTLP_ENDPOINT")
             .env_remove("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")
-            .env_remove("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT");
+            .env_remove("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT")
+            .env_remove("RAYON_NUM_THREADS");
         Ok(command)
     }
 
@@ -160,6 +168,16 @@ impl WorkerLauncher {
     /// Spawn `command` (from [`Self::command`]) contained, with a dedicated inherited IPC write
     /// pipe (blocking handles) and stdout redirected to the diagnostic `stderr` pipe.
     pub fn spawn_blocking_io(&self, command: Command) -> anyhow::Result<BlockingChild> {
+        self.spawn_blocking_io_with_duty(Duty::Serving, command)
+    }
+
+    /// Spawn `command` contained at the OS scheduling priority matching `duty` (normal priority
+    /// for [`Duty::Serving`], reduced priority for [`Duty::Background`]).
+    pub fn spawn_blocking_io_with_duty(
+        &self,
+        duty: Duty,
+        command: Command,
+    ) -> anyhow::Result<BlockingChild> {
         use magnitude_service_utils::worker_ipc::{
             SpawnedWorkerChild, WorkerDiagnostics, spawn_worker_child,
         };
@@ -168,8 +186,10 @@ impl WorkerLauncher {
             stdin,
             ipc_read,
             stderr,
-        } = spawn_worker_child(command, WorkerDiagnostics::Piped)
-            .context("failed to spawn the contained child")?;
+        } = priority::spawn_with_duty(duty, move || {
+            spawn_worker_child(command, WorkerDiagnostics::Piped)
+        })
+        .context("failed to spawn the contained child")?;
         let stderr = stderr.context("contained child stderr missing")?;
         Ok(BlockingChild {
             process,
@@ -215,7 +235,7 @@ fn core_limit_refused(error: &std::io::Error) -> bool {
 }
 
 #[cfg(unix)]
-fn configure_parent_lifetime(command: &mut Command) -> anyhow::Result<()> {
+fn configure_parent_lifetime(command: &mut Command, duty: Duty) -> anyhow::Result<()> {
     use std::os::unix::process::CommandExt as _;
     let parent = std::process::id() as libc::pid_t;
     command.env("MAGNITUDE_ICN_PARENT_PID", parent.to_string());
@@ -232,6 +252,15 @@ fn configure_parent_lifetime(command: &mut Command) -> anyhow::Result<()> {
                     return Err(error);
                 }
             }
+            if matches!(duty, Duty::Serving) {
+                // Serving GPU/Metal workers retire cooperatively via IPC `Shutdown` so active GPU
+                // command buffers finish before exit. Process-group `SIGTERM`/`SIGINT` (e.g. ACN
+                // stopping the ICN group on Quit) must reach the parent service, not kill the
+                // worker directly mid-Metal-execution. `SIG_IGN` is preserved across `exec`, while
+                // `SIGKILL` and parent-death EOF remain active as last-resort containment.
+                libc::signal(libc::SIGTERM, libc::SIG_IGN);
+                libc::signal(libc::SIGINT, libc::SIG_IGN);
+            }
             // Linux PDEATHSIG follows the spawning thread, which may be a temporary
             // blocking-pool thread. The worker's process-parent watchdog owns lifetime.
             if libc::getppid() != parent {
@@ -244,7 +273,7 @@ fn configure_parent_lifetime(command: &mut Command) -> anyhow::Result<()> {
 }
 
 #[cfg(windows)]
-fn configure_parent_lifetime(command: &mut Command) -> anyhow::Result<()> {
+fn configure_parent_lifetime(command: &mut Command, _duty: Duty) -> anyhow::Result<()> {
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     // SAFETY: GetCurrentProcess returns a borrowed pseudo-handle; it is never closed.
     let creation = unsafe { windows_process_creation(GetCurrentProcess()) }?;
@@ -367,12 +396,50 @@ mod tests {
     fn worker_survives_the_spawning_thread() {
         let mut child = std::thread::spawn(|| {
             let mut command = std::process::Command::new("/bin/sh");
-            super::configure_parent_lifetime(&mut command).unwrap();
+            super::configure_parent_lifetime(&mut command, Duty::Background).unwrap();
             command.args(["-c", "sleep 0.2"]).spawn().unwrap()
         })
         .join()
         .unwrap();
         assert!(child.wait().unwrap().success());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn serving_worker_ignores_sigterm_while_background_worker_exits() {
+        use std::os::unix::process::ExitStatusExt as _;
+        use std::time::{Duration, Instant};
+
+        let mut serving_cmd = std::process::Command::new("/bin/sh");
+        super::configure_parent_lifetime(&mut serving_cmd, Duty::Serving).unwrap();
+        let mut serving = serving_cmd.args(["-c", "sleep 0.4"]).spawn().unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        // SAFETY: sending SIGTERM to our own live child pid.
+        unsafe {
+            libc::kill(serving.id() as libc::pid_t, libc::SIGTERM);
+        }
+        let serving_status = serving.wait().unwrap();
+        assert!(
+            serving_status.success(),
+            "Duty::Serving child must ignore process-group SIGTERM, got {serving_status:?}"
+        );
+
+        let mut bg_cmd = std::process::Command::new("/bin/sh");
+        super::configure_parent_lifetime(&mut bg_cmd, Duty::Background).unwrap();
+        let mut bg = bg_cmd.args(["-c", "sleep 5"]).spawn().unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        let started = Instant::now();
+        // SAFETY: sending SIGTERM to our own live child pid.
+        unsafe {
+            libc::kill(bg.id() as libc::pid_t, libc::SIGTERM);
+        }
+        let bg_status = bg.wait().unwrap();
+        assert_eq!(
+            bg_status.signal(),
+            Some(libc::SIGTERM),
+            "Duty::Background child must still terminate on SIGTERM, got {bg_status:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     // Re-enter the test executable to exercise the real watchdog across process death.
@@ -388,7 +455,7 @@ mod tests {
             fs::write(directory.join("ready"), b"ready").unwrap();
         } else {
             let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-            super::configure_parent_lifetime(&mut command).unwrap();
+            super::configure_parent_lifetime(&mut command, Duty::Background).unwrap();
             let mut child = command
                 .args(["--exact", "worker_process::tests::parent_lifetime_fixture"])
                 .env("ICN_PARENT_LIFETIME_WORKER", "1")
@@ -465,13 +532,19 @@ mod tests {
         let launcher = WorkerLauncher::current().expect("service executable");
         let threads = MachineBudget::host().share(Duty::Background);
         for (role, expected_subcommand) in [(WorkerRole::Inference, "inference-worker")] {
-            let command = launcher.command(role, threads).expect("worker command");
+            let command = launcher.command(role, Duty::Background, threads).expect("worker command");
             assert_eq!(
                 command
                     .get_args()
                     .map(|argument| argument.to_string_lossy().into_owned())
                     .collect::<Vec<_>>(),
-                vec![expected_subcommand.to_owned(), "--threads".to_owned(), threads.get().to_string()]
+                vec![
+                    expected_subcommand.to_owned(),
+                    "--threads".to_owned(),
+                    threads.get().to_string(),
+                    "--duty".to_owned(),
+                    "background".to_owned(),
+                ]
             );
             let parent = command
                 .get_envs()

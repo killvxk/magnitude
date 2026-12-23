@@ -143,6 +143,8 @@ pub struct MeasurementProgress {
 pub enum MeasureEvent {
     /// It is about to record its attempt of the point and time it.
     Attempting(PointKey),
+    /// It stored one or more device-property probe results before opening the device.
+    Probed,
     /// It opened its device, before any attempt: a job that ends, or is
     /// killed, before reporting this could not open the machine, which no
     /// point's attempt counts, as it is the machine's present state rather
@@ -435,6 +437,7 @@ pub fn report_measurement(
         if lost.is_none() {
             let message = match event {
                 MeasureEvent::Attempting(key) => WorkerMessage::Attempting { key },
+                MeasureEvent::Probed => WorkerMessage::Probed,
                 MeasureEvent::Opened => WorkerMessage::Opened,
                 MeasureEvent::Progress(progress) => WorkerMessage::MeasureProgress { progress },
                 MeasureEvent::Recorded(key, record) => WorkerMessage::Recorded { key, record },
@@ -442,6 +445,9 @@ pub fn report_measurement(
             lost = sender.send(message).err().map(|error| error.to_string());
         }
     });
+    // Flush compiled program cache writes before reporting `MeasureFinished`
+    // so once the host sees the outcome only `_exit` remains.
+    seismic::ProgramStore::user().settle();
     let exit = match lost {
         Some(error) => WorkerExit::TransportFailed(error),
         None => match sender.send(WorkerMessage::MeasureFinished { failures }) {
@@ -463,8 +469,12 @@ pub fn report_measurement(
 /// normally.
 pub fn end_measured(held: Option<magnitude_executor::assessment::Held>, code: i32) -> ! {
     match held {
-        // Held, not dropped, until the process ends.
-        Some(_points) => super::end_at_once(code),
+        // Held, not dropped, until the process ends; ensure program store
+        // writes are settled for direct callers outside `report_measurement`.
+        Some(_points) => {
+            seismic::ProgramStore::user().settle();
+            super::end_at_once(code)
+        }
         None => std::process::exit(code),
     }
 }
@@ -615,7 +625,9 @@ impl InProcessJobs {
         let mut last = None;
         for executor in &self.executors {
             let outstanding = self.outstanding_for(executor)?;
-            if !outstanding.is_empty() {
+            if !outstanding.is_empty()
+                || seismic::has_unrun_probes(&self.topology, executor, &*seismic::ProgramStore::user())
+            {
                 return Ok((executor.selector(), outstanding));
             }
             last = Some((executor.selector(), outstanding));
@@ -644,7 +656,8 @@ impl InProcessJobs {
         self.request.executor = target_selector;
         self.request.job = MeasureJob(self.request.job.0 + 1);
         let mut recorded = false;
-        let mut report = |event: MeasureEvent| recorded |= matches!(event, MeasureEvent::Recorded(..));
+        let mut report =
+            |event: MeasureEvent| recorded |= matches!(event, MeasureEvent::Recorded(..) | MeasureEvent::Probed);
         #[cfg(feature = "machine-line")]
         let end = match self.line {
             true => measure_line(&self.request, &mut report),
@@ -952,6 +965,9 @@ fn measure_job(request: &MeasureRequest, report: &mut dyn FnMut(MeasureEvent), r
             for kept in &probes.kept {
                 tracing::info!(probe = kept.probe, result = %kept.result.line(), report = %kept.report, "probed the device");
             }
+            if !probes.kept.is_empty() {
+                report(MeasureEvent::Probed);
+            }
             probing.extend(probes.failures.iter().map(|failure| MeasureFailure::Probe { reason: failure.to_string() }));
             catalog
                 .open_with(
@@ -1221,6 +1237,7 @@ fn observed(
     let mut opened = false;
     loop {
         match receive(&mut receiver, ended, lost)? {
+            WorkerMessage::Probed => report(MeasureEvent::Probed),
             WorkerMessage::Opened if !opened => {
                 opened = true;
                 report(MeasureEvent::Opened);

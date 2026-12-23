@@ -1,14 +1,28 @@
+import { tmpdir } from "node:os"
+import { isPathInsideDirectory, resolveInstallationDirectory } from "@magnitudedev/storage"
 import { Command, Options } from "@effect/cli"
 import * as PlatformCommand from "@effect/platform/Command"
 import { BunContext, BunRuntime } from "@effect/platform-bun"
 import { FetchHttpClient } from "@effect/platform"
-import { Cause, Console, Data, Effect, Layer, Option } from "effect"
+import { Cause, Console, Data, Effect, Exit, Layer, Option } from "effect"
 import { AcnRestartRequired, launchAcnServer } from "./server"
 import { installOwnerGuard, makeAcnOwnerControl } from "./owned-control"
 import { ACN_REVISION, ACN_VERSION } from "./version"
 import { resolveRgPath } from "@magnitudedev/ripgrep"
 import { defaultDataDir } from "./data-dir"
 import { ACN_EXECUTABLE_NAME } from "@magnitudedev/release/executables"
+
+// Never retain a Windows cwd handle inside the replaceable installation directory.
+if (process.platform === "win32") {
+  const installDir = resolveInstallationDirectory(process.execPath, "win32")
+  if (Option.isSome(installDir)) {
+    try {
+      if (isPathInsideDirectory(process.cwd(), installDir.value, "win32")) {
+        process.chdir(tmpdir())
+      }
+    } catch { /* best-effort */ }
+  }
+}
 
 const debug = Options.boolean("debug")
 const port = Options.integer("port").pipe(Options.optional)
@@ -99,4 +113,15 @@ const program = cli(process.argv).pipe(
   Effect.tapErrorCause(reportFailure),
   Effect.provide(Layer.merge(BunContext.layer, FetchHttpClient.layer)),
 )
-BunRuntime.runMain(program, { disableErrorReporting: true })
+BunRuntime.runMain(program, {
+  disableErrorReporting: true,
+  // `NodeRuntime.runMain` omits `process.exit(0)` when shutdown finishes via the
+  // owned-control `Shutdown` message (`receivedSignal === false`), leaving Linux
+  // Bun's event loop wedged on residual HTTP/server handles until SIGKILL. All
+  // Effect scopes and finalizers have already completed before `teardown` runs.
+  teardown: (exit, onExit) => {
+    const code = Exit.isFailure(exit) && !Cause.isInterruptedOnly(exit.cause) ? 1 : 0
+    onExit(code)
+    process.exit(code)
+  },
+})

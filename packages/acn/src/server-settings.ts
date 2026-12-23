@@ -3,9 +3,13 @@ import { Context, Effect, Layer, Option, Ref } from "effect"
 import { IcnClient } from "@magnitudedev/icn"
 import { isIP } from "node:net"
 import { homedir, networkInterfaces } from "node:os"
-import { dirname, isAbsolute, join, normalize, parse } from "node:path"
+import { dirname, isAbsolute, join, normalize, parse, resolve } from "node:path"
 import {
   Configuration,
+  DirectoryPathSchema,
+  emptySessionConfig,
+  type AgentMode,
+  Files,
   Models,
   ServerSettingsFailed,
   type DirectoryListing,
@@ -36,11 +40,15 @@ import {
   normalizeMemoryLimitsConfig,
   readStructuredFile,
   canWriteModelStore,
+  isPathInsideDirectory,
+  modelStoreInsideInstallationMessage,
+  resolveInstallationDirectory,
   resolveModelStoreLocation,
   resolveNetworkAccess,
   resolveUsableModelStoreLocation,
   type NetworkAccess,
   type NetworkAccessConfig,
+  type NetworkTls,
 } from "@magnitudedev/storage"
 import { AcnChanges } from "./changes"
 import { containerNetworkConfig, type ContainerInstallation } from "./container"
@@ -52,6 +60,7 @@ export interface AcnHostApi {
   readonly port: number
   readonly activeNetwork: NetworkAccess
   readonly container: Option.Option<ContainerInstallation>
+  readonly installationDir?: Option.Option<string>
 }
 export class AcnHost extends Context.Tag("AcnHost")<AcnHost, AcnHostApi>() {}
 
@@ -69,8 +78,12 @@ export interface ServerSettingsApi {
   readonly setNetworkAccess: (change: NetworkAccessChange) => Effect.Effect<void, ServerSettingsFailed>
   readonly regenerateNetworkApiKey: Effect.Effect<void, ServerSettingsFailed>
   readonly machine: Effect.Effect<ServerMachine>
+  readonly defaultChatMode: Effect.Effect<AgentMode, ServerSettingsFailed>
+  readonly setDefaultChatMode: (mode: AgentMode) => Effect.Effect<void, ServerSettingsFailed>
   readonly onboarding: Effect.Effect<OnboardingSettings, ServerSettingsFailed>
   readonly completeOnboarding: Effect.Effect<void, ServerSettingsFailed>
+  readonly recentMentions: Effect.Effect<ReadonlyArray<string>, ServerSettingsFailed>
+  readonly recordMentions: (paths: ReadonlyArray<string>) => Effect.Effect<void, ServerSettingsFailed>
 }
 export class ServerSettings extends Context.Tag("ServerSettings")<ServerSettings, ServerSettingsApi>() {}
 
@@ -79,6 +92,7 @@ export const networkAccessEquals = (a: NetworkAccess, b: NetworkAccess): boolean
   a.enabled === b.enabled && a.bind === b.bind && a.requireApiKey === b.requireApiKey
   && a.remoteApp === b.remoteApp
   && Option.getOrNull(a.apiKey) === Option.getOrNull(b.apiKey)
+  && Option.getEquivalence<NetworkTls>((x, y) => x.certificate === y.certificate && x.key === y.key)(a.tls, b.tls)
   && a.allowedHosts.length === b.allowedHosts.length && a.allowedHosts.every((host, index) => host === b.allowedHosts[index])
 
 const isTailscaleAddress = (address: string) => {
@@ -114,10 +128,11 @@ export const ServerSettingsLive = Layer.effect(ServerSettings, Effect.gen(functi
     Effect.provideService(FileSystem.FileSystem, fs),
     Effect.flatMap(result => result._tag === "Invalid" ? Effect.fail(result.error) : Effect.succeed(result._tag === "Missing" ? Option.none<string>() : result.value.modelsDirectory)),
   )
+  const installationDir = host.installationDir ?? resolveInstallationDirectory()
   // The engine receives its initial store at spawn, and swaps live when setModelStorage is called.
   const initialActive = yield* readModelsDirectory.pipe(
     Effect.orElseSucceed(() => Option.none<string>()),
-    Effect.flatMap(configured => resolveUsableModelStoreLocation(host.dataDir, configured)),
+    Effect.flatMap(configured => resolveUsableModelStoreLocation(host.dataDir, configured, installationDir)),
     Effect.provideService(FileSystem.FileSystem, fs),
   )
   const active = yield* Ref.make(initialActive.path)
@@ -145,7 +160,10 @@ export const ServerSettingsLive = Layer.effect(ServerSettings, Effect.gen(functi
     Effect.mapError(() => new ServerSettingsFailed({ message: "The onboarding state could not be read. Check access to the Magnitude configuration and try again." })),
   )
 
-  const machine = Effect.succeed<ServerMachine>({ platform: process.platform })
+  const machine = Effect.succeed<ServerMachine>({
+    platform: process.platform,
+    homeDirectory: DirectoryPathSchema.make(resolve(homedir())),
+  })
 
   const icnErrorMessage = (error: unknown, fallback: string): string => {
     if (error && typeof error === "object" && "_tag" in error && (error as { _tag?: unknown })._tag === "GeneratedClientRemoteError") {
@@ -159,7 +177,7 @@ export const ServerSettingsLive = Layer.effect(ServerSettings, Effect.gen(functi
     modelStorage: Effect.all([
       Ref.get(active),
       readModelsDirectory.pipe(
-        Effect.flatMap(configured => resolveUsableModelStoreLocation(host.dataDir, configured).pipe(Effect.provideService(FileSystem.FileSystem, fs))),
+        Effect.flatMap(configured => resolveUsableModelStoreLocation(host.dataDir, configured, installationDir).pipe(Effect.provideService(FileSystem.FileSystem, fs))),
       ),
     ]).pipe(
       Effect.map(([activePath, current]): ModelStorageSettings => ({ active: activePath, path: current.path, source: current.source, defaultPath, warning: current.warning })),
@@ -170,10 +188,16 @@ export const ServerSettingsLive = Layer.effect(ServerSettings, Effect.gen(functi
       if (Option.isSome(trimmed) && (trimmed.value.length === 0 || !isAbsolute(trimmed.value))) {
         return yield* new ServerSettingsFailed({ message: "Choose a full folder path for model storage." })
       }
+      if (Option.isSome(trimmed) && Option.isSome(installationDir) && isPathInsideDirectory(normalize(trimmed.value), installationDir.value)) {
+        return yield* new ServerSettingsFailed({ message: modelStoreInsideInstallationMessage(installationDir.value) })
+      }
+      const target = yield* resolveModelStoreLocation(host.dataDir, trimmed).pipe(Effect.provideService(FileSystem.FileSystem, fs))
+      if (Option.isSome(trimmed) && Option.isSome(installationDir) && isPathInsideDirectory(target.root, installationDir.value)) {
+        return yield* new ServerSettingsFailed({ message: modelStoreInsideInstallationMessage(installationDir.value) })
+      }
       if (Option.isSome(trimmed) && !(yield* canWriteModelStore(normalize(trimmed.value)).pipe(Effect.provideService(FileSystem.FileSystem, fs)))) {
         return yield* new ServerSettingsFailed({ message: `Magnitude can't create or write files in ${trimmed.value}. Choose a folder the Magnitude service can write to.` })
       }
-      const target = yield* resolveModelStoreLocation(host.dataDir, trimmed).pipe(Effect.provideService(FileSystem.FileSystem, fs))
       yield* writes.withPermits(1)(Effect.gen(function* () {
         if (Option.isSome(icnClient)) {
           yield* icnClient.value.system.setModelStore({ payload: { root: target.root } }).pipe(
@@ -452,6 +476,7 @@ export const ServerSettingsLive = Layer.effect(ServerSettings, Effect.gen(functi
           apiKey: Option.fromNullable(current.apiKey),
           interfaces,
           port: host.port,
+          tls: Option.isSome(host.activeNetwork.tls),
           reachableAddresses: servedAddresses(host.activeNetwork, interfaces),
           pending: !networkAccessEquals(resolved, host.activeNetwork),
           warning: Option.orElse(resolved.warning, () => host.activeNetwork.warning),
@@ -488,10 +513,32 @@ export const ServerSettingsLive = Layer.effect(ServerSettings, Effect.gen(functi
       Effect.zipRight(poke(Configuration.getNetworkAccess._tag)),
     ))),
     machine,
+    defaultChatMode: readStructuredFile(storage.paths.configFile, MagnitudeConfigSchema.pick("defaultChatMode")).pipe(
+      Effect.provideService(FileSystem.FileSystem, fs),
+      Effect.flatMap(result => result._tag === "Invalid" ? Effect.fail(result.error)
+        : Effect.succeed(result._tag === "Missing" ? emptySessionConfig.mode : Option.getOrElse(result.value.defaultChatMode, () => emptySessionConfig.mode))),
+      Effect.mapError(() => new ServerSettingsFailed({ message: "Couldn’t read default permissions. Check defaultChatMode in config.json." })),
+    ),
+    setDefaultChatMode: mode => writes.withPermits(1)(config.update(current => ({ ...current, defaultChatMode: Option.some(mode) }))).pipe(
+      Effect.mapError(() => new ServerSettingsFailed({ message: "Couldn’t save default permissions. Check access to config.json." })),
+      Effect.zipRight(poke(Configuration.getDefaultChatMode._tag)),
+    ),
     onboarding: readOnboarding,
     completeOnboarding: writes.withPermits(1)(config.update(current => ({ ...current, onboarding: Option.some("Completed" as const) }))).pipe(
       Effect.mapError(() => new ServerSettingsFailed({ message: "Onboarding could not be saved. Check access to the Magnitude configuration and try again." })),
       Effect.zipRight(poke(Configuration.getOnboarding._tag)),
+    ),
+    recentMentions: readStructuredFile(storage.paths.configFile, MagnitudeConfigSchema.pick("recentMentions")).pipe(
+      Effect.provideService(FileSystem.FileSystem, fs),
+      Effect.flatMap(result => result._tag === "Invalid" ? Effect.fail(result.error) : Effect.succeed(result._tag === "Missing" ? [] as ReadonlyArray<string> : Option.getOrElse(result.value.recentMentions, () => [] as ReadonlyArray<string>))),
+      Effect.mapError(() => new ServerSettingsFailed({ message: "Recent mentions could not be read. Check access to the Magnitude configuration and try again." })),
+    ),
+    recordMentions: (paths: ReadonlyArray<string>) => paths.length === 0 ? Effect.void : writes.withPermits(1)(config.update((saved) => {
+      const previous = Option.getOrElse(saved.recentMentions, () => [] as ReadonlyArray<string>)
+      return { ...saved, recentMentions: Option.some([...new Set([...[...paths].reverse(), ...previous])].slice(0, 64)) }
+    })).pipe(
+      Effect.mapError(() => new ServerSettingsFailed({ message: "Recent mentions could not be saved. Check access to the Magnitude configuration and try again." })),
+      Effect.zipRight(poke(Files.searchMentions._tag)),
     ),
   })
 }))

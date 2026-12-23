@@ -142,11 +142,12 @@ pub(crate) const TIMESTAMP_SLAB_QUERIES: u32 = 1024;
 /// `vkFreeCommandBuffers`.
 const MIN_FREE_COMMANDS: usize = 64;
 
-/// Minimum pooled argument chunks retained across queue drains (2 × 256 KiB =
-/// 512 KiB) so steady-state pipelined / multi-chunk submissions keep an upload
-/// slab resident and never hit a 256 KiB mid-submit `AllocationCapacity` cliff
-/// once the expert bank fills VRAM.
-const MIN_FREE_CHUNKS: usize = 2;
+/// Minimum pooled argument chunks retained across queue drains, matched 1:1
+/// with [`MIN_FREE_COMMANDS`] (up to 64 × 256 KiB = 16 MiB allocated strictly
+/// on demand) so streamed MoE multi-park steps reuse pooled argument chunks
+/// across concurrent submissions with zero mid-submit upload churn once the
+/// expert bank fills VRAM.
+const MIN_FREE_CHUNKS: usize = MIN_FREE_COMMANDS;
 
 /// Structural retention cap for submission free lists (`free_queries`): one
 /// ready resource for the next submission plus one per active in-flight
@@ -1872,7 +1873,13 @@ impl Device {
             let range = buffer.range();
             match range.mapped() {
                 // SAFETY: the block's own mapping, which nothing else reaches yet.
-                Some(base) => unsafe { std::ptr::write_bytes(base, 0, range.bytes() as usize) },
+                Some(base) => {
+                    unsafe { std::ptr::write_bytes(base, 0, range.bytes() as usize) };
+                    // Drain per-core x86 write-combining buffers on uncached
+                    // mapped blocks (e.g. ReBAR VRAM / Upload) before another
+                    // thread submits device work reading this block.
+                    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+                }
                 None if self.inner.side.is_some() => self.inner.zero(&[(range, 0, range.bytes())])?,
                 None => drop(self.transfer(range, |_| Staged::Zero)?),
             }
@@ -2333,7 +2340,7 @@ impl Device {
         .map(|pool| QuerySlice::Dedicated { pool, count: queries })
     }
 
-    /// An argument chunk in upload storage.
+    /// An argument chunk from the dedicated mandatory submission argument pool.
     pub(crate) fn argument_chunk(
         &self,
         _recording: &mut Recording,
@@ -2348,7 +2355,7 @@ impl Device {
             Some(chunk) => Ok(chunk),
             None => self.inner.memory.allocate(
                 &self.inner.device,
-                self.opened.pools.upload(),
+                self.opened.pools.arguments(),
                 ARGUMENT_CHUNK_BYTES,
                 256,
                 &self.opened.stores,
@@ -2633,20 +2640,22 @@ impl Inner {
         let mut extensions: Vec<&CStr> = device_info::FLOOR_EXTENSIONS.to_vec();
         // Enabled wherever the device supports it, whether or not formation
         // takes the path, so the measurement job's probes reach it.
-        let matrix = properties.matrix.holds();
+        let matrix = info.queried_cooperative_matrix();
         if matrix {
             extensions.push(ash::khr::cooperative_matrix::NAME);
         }
         if target.f32_atomic_add {
             extensions.push(ash::ext::shader_atomic_float::NAME);
         }
-        if properties.fma_32.holds() {
+        let shader_fma_enabled = info.shader_fma().float32;
+        if shader_fma_enabled {
             extensions.push(device_info::SHADER_FMA_EXTENSION);
         }
         if target.subgroup_uniform_control_flow {
             extensions.push(ash::khr::shader_subgroup_uniform_control_flow::NAME);
         }
-        if target.maximal_reconvergence {
+        let maximal_reconvergence_enabled = info.queried_maximal_reconvergence();
+        if maximal_reconvergence_enabled {
             extensions.push(ash::khr::shader_maximal_reconvergence::NAME);
         }
         if info.pipeline_statistics {
@@ -2661,14 +2670,12 @@ impl Inner {
             .collect::<Vec<_>>();
         let mut shader_fma = device_info::ShaderFmaFeatures::default();
         shader_fma.float16 = info.shader_fma().float16.into();
-        shader_fma.float32 = properties.fma_32.holds().into();
+        shader_fma.float32 = shader_fma_enabled.into();
         shader_fma.float64 = info.shader_fma().float64.into();
 
-        let mut explicit = vk::PhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR::default()
-            .workgroup_memory_explicit_layout(true)
-            .workgroup_memory_explicit_layout_scalar_block_layout(true)
-            .workgroup_memory_explicit_layout8_bit_access(true)
-            .workgroup_memory_explicit_layout16_bit_access(true);
+        let mut explicit = device_info::explicit_layout_features(
+            info.workgroup_memory_explicit_layout_8_bit_access,
+        );
         let mut cooperative =
             vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default().cooperative_matrix(true);
         let mut atomic_float = vk::PhysicalDeviceShaderAtomicFloatFeaturesEXT::default()
@@ -2682,7 +2689,10 @@ impl Inner {
         let mut f12 = vk::PhysicalDeviceVulkan12Features::default()
             .buffer_device_address(true)
             .shader_int8(true)
-            .shader_float16(target.float16)
+            // Enabled wherever queried so probes opened with unrun `Probed`
+            // can validly test `OpCapability Float16`; `FormationTarget.float16`
+            // still decides whether formed kernels emit any fp16 operations.
+            .shader_float16(info.queried_float16())
             .storage_buffer8_bit_access(true)
             .scalar_block_layout(true)
             .timeline_semaphore(true)
@@ -2714,13 +2724,13 @@ impl Inner {
         if target.f32_atomic_add {
             features = features.push_next(&mut atomic_float);
         }
-        if properties.fma_32.holds() {
+        if shader_fma_enabled {
             features = features.push_next(&mut shader_fma);
         }
         if target.subgroup_uniform_control_flow {
             features = features.push_next(&mut uniform_control_flow);
         }
-        if target.maximal_reconvergence {
+        if maximal_reconvergence_enabled {
             features = features.push_next(&mut maximal_reconvergence);
         }
         let mut executables =
@@ -2987,15 +2997,7 @@ impl Inner {
     }
 
     fn staging_bytes(&self) -> u64 {
-        let device_local_bytes: u64 = self
-            .info
-            .memory
-            .heaps
-            .iter()
-            .filter(|h| h.device_local)
-            .map(|h| h.bytes)
-            .sum();
-        staging_bytes_for_device(device_local_bytes, None)
+        staging_bytes_for_device(self.info.memory.device_local_bytes(), None)
     }
 }
 
@@ -3112,6 +3114,17 @@ impl Inner {
             for &(range, offset, bytes) in regions {
                 device.cmd_fill_buffer(command, range.raw(), range.offset() + offset, bytes, 0);
             }
+            // Make the zero fills available to later device work on any queue
+            // and to host reads before signaling the completion fence
+            // (matching `TransferQueue::copy_after`).
+            barrier(
+                device,
+                command,
+                vk::PipelineStageFlags2::TRANSFER,
+                vk::AccessFlags2::TRANSFER_WRITE,
+                vk::PipelineStageFlags2::ALL_COMMANDS | vk::PipelineStageFlags2::HOST,
+                vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE | vk::AccessFlags2::HOST_READ,
+            );
         }
         self.vk("vkEndCommandBuffer", |device| unsafe {
             device.end_command_buffer(command)
@@ -3390,9 +3403,10 @@ mod reconcile_tests {
         assert_eq!(free_cap(3), 4);
         assert_eq!(free_command_cap(0), MIN_FREE_COMMANDS);
         assert_eq!(free_command_cap(MIN_FREE_COMMANDS + 5), MIN_FREE_COMMANDS + 6);
+        assert_eq!(MIN_FREE_CHUNKS, MIN_FREE_COMMANDS);
         assert_eq!(free_chunk_cap(0), MIN_FREE_CHUNKS);
-        assert_eq!(free_chunk_cap(1), MIN_FREE_CHUNKS);
-        assert_eq!(free_chunk_cap(3), 4);
+        assert_eq!(free_chunk_cap(32), MIN_FREE_CHUNKS);
+        assert_eq!(free_chunk_cap(MIN_FREE_CHUNKS + 5), MIN_FREE_CHUNKS + 6);
         assert_eq!(TIMESTAMP_SLAB_QUERIES % 2, 0);
 
         let mut pool = vec![10, 20, 30, 40, 50];

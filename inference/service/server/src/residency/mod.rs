@@ -228,11 +228,34 @@ pub trait ResidencyWorker: Send + Sync {
     /// Whether the worker has answered its shutdown: it serves nothing more, every request it
     /// held answered, and what is left of it is its release.
     fn answered_shutdown(&self) -> bool;
+    /// Whether the worker's IPC connection has already closed without answering `Unloaded`
+    /// (e.g. crash, `SIGKILL`/`SIGABRT`, or broken pipe). When true, sending `shutdown()` and
+    /// waiting for an `Unloaded` answer cannot succeed; release terminates immediately if the
+    /// process has not yet exited.
+    fn connection_closed(&self) -> bool {
+        false
+    }
+    /// Non-blocking OS-level check for whether the worker process has already exited
+    /// or entered an exiting/zombie state (such as macOS `?E` / `P_WEXIT` while its
+    /// IPC pipe file descriptors remain open). Returns `Some(reason)` when the
+    /// process is definitely gone or tearing down and cannot keep serving.
+    fn process_exiting_reason(&self) -> Option<String> {
+        match self.try_wait() {
+            Ok(Some(status)) => Some(format!("inference worker process exited ({status})")),
+            _ => None,
+        }
+    }
     /// The loss of the worker, `error`, as the service reports it, whether the worker was loading
     /// or serving: with its exit status and the tail of its standard error, where a panic or a
     /// fault reported itself. Blocking: the status is observed for up to a second, as the
     /// protocol stream closes just before the process is reaped.
     fn loss(&self, error: &dyn std::fmt::Display) -> String;
+    /// Non-blocking [`Self::loss`]: inspects any already-available exit status (`try_wait`) and
+    /// buffered stderr diagnostics immediately without sleeping on `EXIT_OBSERVATION`, so
+    /// supervising a dead resident transitions residency out of `Ready` immediately.
+    fn loss_now(&self, error: &dyn std::fmt::Display) -> String {
+        self.loss(error)
+    }
 }
 
 fn verify_worker_retirement(worker: &dyn ResidencyWorker) -> Result<(), ModelOperationFailure> {
@@ -466,6 +489,9 @@ enum ResidencyCommand<R> {
         instance_id: ModelInstanceId,
         result: Result<PreparedResidency<R>, ModelOperationFailure>,
     },
+    Shutdown {
+        reply: tokio::sync::oneshot::Sender<Result<(), InventoryError>>,
+    },
     Notification(ResidencyNotification),
 }
 
@@ -663,6 +689,16 @@ impl<R: Send + 'static> ResidencyClient<R> {
         let (reply, response) = tokio::sync::oneshot::channel();
         self.commands
             .send(ResidencyCommand::ReleasePackages { package_ids, loaded, reply })
+            .map_err(|_| owner_stopped())?;
+        response.await.map_err(|_| owner_stopped())?
+    }
+
+    /// Gracefully stop any active or loading model instance and prove its worker has exited
+    /// before the residency actor itself is torn down.
+    pub async fn shutdown(&self) -> Result<(), InventoryError> {
+        let (reply, response) = tokio::sync::oneshot::channel();
+        self.commands
+            .send(ResidencyCommand::Shutdown { reply })
             .map_err(|_| owner_stopped())?;
         response.await.map_err(|_| owner_stopped())?
     }
@@ -899,6 +935,18 @@ impl LoadGate {
     }
 }
 
+/// Liveness verdict for a currently `Ready` resident engine observed on demand
+/// (e.g. before granting a lease or serving a snapshot) before the supervisor's
+/// asynchronous notification arrives.
+pub enum ResidentHealth {
+    /// The worker connection is still open and serving.
+    Serving,
+    /// The worker unloaded its model under memory pressure.
+    MemoryPressure,
+    /// The worker stopped serving unexpectedly (crash, exit, device lost, broken pipe).
+    Failed(ModelOperationFailure),
+}
+
 /// Loads, supervises and releases workers for the actor.
 pub trait ModelResidencyDriver: Clone + Send + Sync + 'static {
     /// What a lease on a ready instance hands out.
@@ -925,6 +973,14 @@ pub trait ModelResidencyDriver: Clone + Send + Sync + 'static {
         worker: Arc<dyn ResidencyWorker>,
         resident: Self::Resident,
     );
+    /// Non-blocking liveness check for a currently `Ready` resident engine.
+    fn check_resident(
+        &self,
+        _resident: &Self::Resident,
+        _worker: &dyn ResidencyWorker,
+    ) -> ResidentHealth {
+        ResidentHealth::Serving
+    }
     fn idle_timeout(&self) -> Option<std::time::Duration>;
     /// Residency's demand for the device (an instance loading, ready or releasing, or a load
     /// queued) ended: the driver lets go of the device it held across the gaps between a release
@@ -951,6 +1007,8 @@ pub struct ModelResidency<D: ModelResidencyDriver> {
     demanded: bool,
     /// Circuit breaker tracking consecutive `device_lost` failures across loads and serving.
     device_lost: DeviceLostBreaker,
+    /// Once graceful shutdown has begun, no new load or acquisition may start.
+    shutting_down: bool,
 }
 
 impl<D: ModelResidencyDriver> ModelResidency<D> {
@@ -969,6 +1027,7 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
             idle: None,
             demanded: false,
             device_lost: DeviceLostBreaker::default(),
+            shutting_down: false,
         }
     }
 
@@ -1045,9 +1104,13 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
                 let _ = reply.send(());
             }
             ResidencyCommand::Snapshot { reply } => {
+                self.reconcile_retirement_failure();
+                self.evict_dead_ready();
                 let _ = reply.send(self.snapshot());
             }
             ResidencyCommand::ActiveModel { reply } => {
+                self.reconcile_retirement_failure();
+                self.evict_dead_ready();
                 let _ = reply.send(self.active_model());
             }
             ResidencyCommand::ReleasePackages { package_ids, loaded, reply } => {
@@ -1057,6 +1120,7 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
                 instance_id,
                 result,
             } => self.load_finished(instance_id, result),
+            ResidencyCommand::Shutdown { reply } => self.begin_shutdown(reply),
             ResidencyCommand::Notification(notification) => self.notify(notification),
         }
     }
@@ -1172,14 +1236,63 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
         self.publish_current();
     }
 
+    /// If a `Ready` resident engine's connection has already closed (before
+    /// `MemorySupervisor`'s async `WorkerFailed` / `ReleaseRequested` arrives),
+    /// transition out of `Ready` immediately so neither `acquire`, `lease_exact`,
+    /// `reconcile_waiters`, nor `snapshot` ever hands out or reports a dead worker.
+    fn evict_dead_ready(&mut self) -> bool {
+        let (instance_id, health) = match &self.state {
+            ResidencyState::Ready(ready) => (
+                ready.instance.id.clone(),
+                self.controller
+                    .check_resident(&ready.resources.resident, ready.resources.worker.as_ref()),
+            ),
+            _ => return false,
+        };
+        match health {
+            ResidentHealth::Serving => false,
+            ResidentHealth::MemoryPressure => {
+                self.begin_ready_release(ModelReleaseReason::MemoryPressure, Vec::new());
+                true
+            }
+            ResidentHealth::Failed(failure) => {
+                self.worker_failed(instance_id, failure);
+                true
+            }
+        }
+    }
+
+    /// If a previous release left `RetirementFailed` because the OS had not yet
+    /// shown the process gone, re-check non-blocking `try_wait()` and finish
+    /// transitioning to `Vacant` as soon as retirement is proven.
+    fn reconcile_retirement_failure(&mut self) {
+        let retired_instance = match &self.state {
+            ResidencyState::Releasing(ReleasingResidency {
+                instance,
+                operation: ReleaseOperation::RetirementFailed { worker, .. },
+                ..
+            }) if verify_worker_retirement(worker.as_ref()).is_ok() => Some(instance.id.clone()),
+            _ => None,
+        };
+        if let Some(instance_id) = retired_instance {
+            self.finish_stopped(instance_id);
+        }
+    }
+
     fn acquire(&mut self, waiter: AcquisitionWaiter<D::Resident>) {
         if waiter.reply.is_closed() {
             return;
         }
+        if self.shutting_down {
+            let _ = waiter.reply.send(Err(owner_stopped()));
+            return;
+        }
+        self.reconcile_retirement_failure();
         if let Some(failure) = self.retirement_failure() {
             let _ = waiter.reply.send(Err(Self::inventory_failure(failure)));
             return;
         }
+        self.evict_dead_ready();
         if waiter.is_warm() && self.device_lost.is_tripped() {
             tracing::info!(
                 model.id = %waiter.target.model_id,
@@ -1292,6 +1405,9 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
     fn reconcile_waiters(&mut self) {
         let had_waiters = !self.queue.is_empty();
         self.queue.retain(|waiter| !waiter.reply.is_closed());
+        if self.evict_dead_ready() {
+            return;
+        }
         while let ResidencyState::Ready(ready) = &self.state {
             let Some(next) = self.queue.front() else {
                 if had_waiters {
@@ -1336,6 +1452,7 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
         loaded: LoadedPackages,
         reply: tokio::sync::oneshot::Sender<Result<(), InventoryError>>,
     ) {
+        self.reconcile_retirement_failure();
         if let Some(failure) = self.retirement_failure() {
             let _ = reply.send(Err(Self::inventory_failure(failure)));
             return;
@@ -1477,6 +1594,7 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
         &mut self,
         instance_id: &ModelInstanceId,
     ) -> Result<ResidencyLease<D::Resident>, InventoryError> {
+        self.evict_dead_ready();
         let state = std::mem::replace(&mut self.state, ResidencyState::Vacant);
         let ResidencyState::Ready(mut ready) = state else {
             self.state = state;
@@ -1636,6 +1754,74 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
             },
         };
         self.publish_current();
+    }
+
+    fn begin_shutdown(
+        &mut self,
+        reply: tokio::sync::oneshot::Sender<Result<(), InventoryError>>,
+    ) {
+        self.shutting_down = true;
+        for waiter in self.queue.drain(..) {
+            let _ = waiter
+                .reply
+                .send(Err(stopped_instance_preparation_error(&ModelReleaseReason::UserStop)));
+        }
+        match std::mem::replace(&mut self.state, ResidencyState::Vacant) {
+            ResidencyState::Vacant => {
+                let _ = reply.send(Ok(()));
+            }
+            ResidencyState::Loading(loading) => {
+                self.state = ResidencyState::Loading(loading);
+                self.cancel_loading(ModelReleaseReason::UserStop, vec![reply]);
+            }
+            ResidencyState::Ready(ready) => {
+                // Use the graceful shutdown path (`interrupted = false`) so GPU/Metal workers can
+                // finish in-flight command buffers, answer `Unloaded`, and release device buffers
+                // cleanly before the service exits instead of getting `SIGKILL`'d mid-execution.
+                if ready.ready_since.elapsed() >= DEVICE_LOST_HEALTHY_WINDOW {
+                    self.device_lost.reset();
+                }
+                let stopping = ready.stopping(ModelReleaseReason::UserStop);
+                let control = self.controller.start_worker_release(
+                    ready.instance.id.clone(),
+                    ready.resources.worker,
+                    false,
+                );
+                self.state = ResidencyState::Releasing(ReleasingResidency {
+                    instance: stopping,
+                    reason: ModelReleaseReason::UserStop,
+                    terminal_failure: None,
+                    operation: ReleaseOperation::Stopping { control },
+                    stop_replies: vec![reply],
+                });
+                self.publish_current();
+            }
+            ResidencyState::Releasing(mut releasing) => {
+                releasing.reason = ModelReleaseReason::UserStop;
+                releasing.stop_replies.push(reply);
+                match &mut releasing.operation {
+                    ReleaseOperation::StoppingLoad { .. } | ReleaseOperation::Stopping { .. } => {}
+                    ReleaseOperation::Draining { resources } => {
+                        let control = self.controller.start_worker_release(
+                            releasing.instance.id.clone(),
+                            Arc::clone(&resources.worker),
+                            false,
+                        );
+                        releasing.operation = ReleaseOperation::Stopping { control };
+                    }
+                    ReleaseOperation::RetirementFailed { worker, .. } => {
+                        let control = self.controller.start_worker_release(
+                            releasing.instance.id.clone(),
+                            Arc::clone(worker),
+                            false,
+                        );
+                        releasing.operation = ReleaseOperation::Stopping { control };
+                    }
+                }
+                self.state = ResidencyState::Releasing(releasing);
+                self.publish_current();
+            }
+        }
     }
 
     fn load_progress(
@@ -2389,6 +2575,8 @@ mod tests {
         shutdown: AtomicU64,
         retired: std::sync::atomic::AtomicBool,
         fail_retirement: std::sync::atomic::AtomicBool,
+        /// Simulates a worker whose IPC connection already closed (`EngineClient::check().is_err()`).
+        dead: std::sync::atomic::AtomicBool,
     }
 
     impl ResidencyWorker for TestResidencyWorker {
@@ -2429,6 +2617,10 @@ mod tests {
             );
         }
 
+        fn connection_closed(&self) -> bool {
+            self.dead.load(Ordering::Acquire)
+        }
+
         /// Its shutdown retires it at once, or leaves it to the bound and its kill.
         fn answered_shutdown(&self) -> bool {
             false
@@ -2437,6 +2629,22 @@ mod tests {
 
     impl ModelResidencyDriver for TestResidencyDriver {
         type Resident = TestResident;
+
+        fn check_resident(
+            &self,
+            _resident: &Self::Resident,
+            worker: &dyn ResidencyWorker,
+        ) -> ResidentHealth {
+            if worker.connection_closed() {
+                ResidentHealth::Failed(ModelOperationFailure::new(
+                    "worker_exited",
+                    "inference worker stopped serving: the worker ended",
+                    true,
+                ))
+            } else {
+                ResidentHealth::Serving
+            }
+        }
 
         fn client(&self) -> &ResidencyClient<TestResident> {
             &self.client
@@ -4183,12 +4391,7 @@ mod tests {
             });
 
         // Finish loading the refreshed standalone configuration.
-        let worker = Arc::new(TestResidencyWorker {
-            interrupted: AtomicU64::new(0),
-            shutdown: AtomicU64::new(0),
-            retired: std::sync::atomic::AtomicBool::new(false),
-            fail_retirement: std::sync::atomic::AtomicBool::new(false),
-        });
+        let worker = Arc::new(TestResidencyWorker::default());
         client.load_completion().finish(
             instance_id.clone(),
             Ok(PreparedResidency {
@@ -4646,6 +4849,201 @@ mod tests {
             InventoryError::ModelOperation { ref code, retryable: false, .. } if code == "device_lost"
         ));
         assert!(loads.try_recv().is_err(), "queued model-b must NOT spawn a worker");
+        actor.abort();
+    }
+
+    /// Issue #696 (Bug 2B + auto-reload + RetirementFailed self-heal):
+    /// 1. When a Ready worker's connection is already closed (BEFORE `WorkerFailed`
+    ///    is delivered), `lease_exact()` never hands out the dead client and evicts it.
+    /// 2. When `acquire()` arrives against a dead Ready worker (BEFORE `WorkerFailed`),
+    ///    it NEVER hands out the dead lease, transitions out of Ready, retires the
+    ///    dead worker, automatically reloads a fresh worker, and resolves with the
+    ///    new live instance (zero zombie `"loaded"` / HTTP 500 loop!).
+    /// 3. `snapshot()` on a dead Ready worker never reports `Ready`.
+    /// 4. If `RetirementFailed` occurred while the worker was still exiting, once
+    ///    `try_wait()` later proves exit, the next `acquire()` self-heals to Vacant
+    ///    and loads cleanly without needing manual `magnitude models stop`.
+    #[tokio::test]
+    async fn dead_ready_worker_evicted_on_acquire_lease_exact_snapshot_and_reloads_cleanly() {
+        let (client, mut loads, workers, actor) = test_residency(true);
+        let inference = || ResidencyAcquisition::Inference { progress: None };
+
+        // 1. Load worker 1 and mark its connection dead WITHOUT sending WorkerFailed.
+        let ResidencyGrant::Lease(lease1) = client
+            .acquire(test_target("model-a"), inference())
+            .await
+            .expect("worker 1 ready")
+        else {
+            panic!("expected lease");
+        };
+        let (id1, _) = loads.recv().await.expect("worker 1 spawned");
+        assert_eq!(lease1.instance_id(), &id1);
+        drop(lease1);
+
+        let worker1 = Arc::clone(&workers.lock().unwrap()[0]);
+        worker1.dead.store(true, Ordering::Release);
+
+        // `acquire()` arriving before `WorkerFailed` must NOT hand out dead `id1`:
+        // it must evict `id1`, reap it, auto-reload `id2`, and grant a lease on `id2`!
+        let ResidencyGrant::Lease(lease2) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            client.acquire(test_target("model-a"), inference()),
+        )
+        .await
+        .expect("acquire after dead ready worker must auto-reload promptly")
+        .expect("auto-reload must succeed")
+        else {
+            panic!("expected lease");
+        };
+        let (id2, _) = loads.recv().await.expect("worker 2 spawned after evicting dead worker 1");
+        assert_ne!(id1, id2, "dead worker 1 must be replaced by fresh worker 2");
+        assert_eq!(lease2.instance_id(), &id2, "caller must receive live worker 2 lease, never dead worker 1");
+        drop(lease2);
+
+        // 2. Mark worker 2 dead WITHOUT sending WorkerFailed: `lease_exact(&id2)`
+        //    must reject with NotReady and transition out of Ready immediately.
+        let worker2 = Arc::clone(&workers.lock().unwrap()[1]);
+        worker2.dead.store(true, Ordering::Release);
+        assert!(
+            matches!(client.lease(id2.clone()).await, Err(InventoryError::NotReady(_))),
+            "lease_exact must never hand out a dead resident"
+        );
+        // After release completes, snapshot shows Failed terminal (never zombie Ready).
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let snap = client.snapshot().await.unwrap();
+        assert!(
+            snap.instances.iter().all(|i| !matches!(i.lifecycle, ModelInstanceLifecycle::Ready { .. })),
+            "dead worker must not remain Ready in snapshot: {:?}",
+            snap.instances
+        );
+
+        // 3. Load worker 3, mark dead WITHOUT WorkerFailed, verify `snapshot()` immediately
+        //    evicts it out of Ready (never reports zombie loaded).
+        let ResidencyGrant::Ready(inst3) = client
+            .acquire(test_target("model-a"), ResidencyAcquisition::Warm)
+            .await
+            .expect("worker 3 ready")
+        else {
+            panic!("expected warm ready");
+        };
+        let (id3, _) = loads.recv().await.expect("worker 3 spawned");
+        assert_eq!(inst3.id, id3);
+        let worker3 = Arc::clone(&workers.lock().unwrap()[2]);
+        worker3.dead.store(true, Ordering::Release);
+        let snap_after_death = client.snapshot().await.unwrap();
+        assert!(
+            snap_after_death
+                .instances
+                .iter()
+                .all(|i| !matches!(i.lifecycle, ModelInstanceLifecycle::Ready { .. })),
+            "snapshot() must immediately evict dead ready worker instead of reporting Ready: {:?}",
+            snap_after_death.instances
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+        // 4. RetirementFailed self-heals once the OS finishes reaping the worker.
+        let ResidencyGrant::Ready(inst4) = client
+            .acquire(test_target("model-a"), ResidencyAcquisition::Warm)
+            .await
+            .expect("worker 4 ready")
+        else {
+            panic!("expected warm ready");
+        };
+        let (id4, _) = loads.recv().await.expect("worker 4 spawned");
+        assert_eq!(inst4.id, id4);
+        let worker4 = Arc::clone(&workers.lock().unwrap()[3]);
+        worker4.fail_retirement.store(true, Ordering::Release);
+        worker4.dead.store(true, Ordering::Release);
+        // Trigger retirement failure via snapshot + wait for release_finished.
+        let _ = client.snapshot().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        // While worker4 is STILL unproven (retired == false), acquire must still refuse.
+        assert!(matches!(
+            client.acquire(test_target("model-a"), inference()).await,
+            Err(InventoryError::ModelOperation { code, .. }) if code == "worker_retirement_failed"
+        ));
+        // Now the OS finishes reaping worker4 (`retired = true`): next acquire self-heals!
+        worker4.retired.store(true, Ordering::Release);
+        let ResidencyGrant::Lease(lease5) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            client.acquire(test_target("model-a"), inference()),
+        )
+        .await
+        .expect("self-heal acquire after worker finally exits")
+        .expect("must reload cleanly once worker retirement is proven")
+        else {
+            panic!("expected lease");
+        };
+        let (id5, _) = loads.recv().await.expect("worker 5 spawned after self-heal");
+        assert_eq!(lease5.instance_id(), &id5);
+        drop(lease5);
+        client.stop(id5).await.unwrap();
+        actor.abort();
+    }
+
+    #[tokio::test]
+    async fn shutdown_gracefully_unloads_ready_worker_and_rejects_new_acquisitions() {
+        let (client, mut loads, workers, actor) = test_residency(true);
+        let inference = || ResidencyAcquisition::Inference { progress: None };
+
+        let ResidencyGrant::Lease(lease) = client
+            .acquire(test_target("model-a"), inference())
+            .await
+            .expect("ready lease")
+        else {
+            panic!("expected lease");
+        };
+        let _ = loads.recv().await.expect("worker spawned");
+        let worker = Arc::clone(&workers.lock().unwrap()[0]);
+
+        // Even with an active lease held, graceful service shutdown must request worker.shutdown()
+        // (not instant terminate/SIGKILL) and prove the worker retired before returning.
+        client.shutdown().await.expect("graceful shutdown");
+        assert_eq!(worker.shutdown.load(Ordering::Acquire), 1);
+        assert_eq!(worker.interrupted.load(Ordering::Acquire), 0);
+        assert!(worker.retired.load(Ordering::Acquire));
+
+        // New acquisitions after shutdown starts are rejected immediately.
+        assert!(client.acquire(test_target("model-a"), inference()).await.is_err());
+
+        drop(lease);
+        actor.abort();
+    }
+
+    #[tokio::test]
+    async fn shutdown_cancels_in_flight_warm_load_and_retires_worker() {
+        let (client, mut loads, _workers, actor) = test_residency(false);
+
+        let warm_handle = tokio::spawn({
+            let client = client.clone();
+            async move {
+                client
+                    .acquire(test_target("model-a"), ResidencyAcquisition::Warm)
+                    .await
+            }
+        });
+        let (instance_id, _) = loads.recv().await.expect("loading instance started");
+        let worker = Arc::new(TestResidencyWorker::default());
+        client.notifier().send(ResidencyNotification::LoadWorkerStarted {
+            instance_id,
+            worker: Arc::clone(&worker) as Arc<dyn ResidencyWorker>,
+        });
+        // Wait for the actor to process LoadWorkerStarted before cancelling.
+        let _ = client.snapshot().await.expect("snapshot");
+
+        // Dropping the HTTP caller's ensure_resident future cancels its waiter before
+        // runtime.shutdown() runs; residency shutdown must still cancel the in-flight
+        // warm load and retire its worker promptly.
+        warm_handle.abort();
+        let _ = warm_handle.await;
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), client.shutdown())
+            .await
+            .expect("mid-load residency shutdown must complete promptly")
+            .expect("residency shutdown succeeds");
+        assert!(worker.interrupted.load(Ordering::Acquire) >= 1);
+        assert!(worker.retired.load(Ordering::Acquire));
+
         actor.abort();
     }
 }

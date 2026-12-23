@@ -54,7 +54,7 @@ use tokio::sync::{Mutex, watch};
 use crate::assessment::assessor::{EngineHeaderVerdicts, ModelAssessor};
 use crate::assessment::candidates::{ManagedModelCandidates, engine_architectures};
 use crate::assessment::environment::{AssessmentEnvironment, ServingDevice, assessment_structure};
-use crate::assessment::measurement::{self, MeasurementStatus, ServiceMachine};
+use crate::assessment::measurement::{self, MeasurementStatus, ServiceMachine, StoredRecords as _};
 use crate::assessment::{HostDevice, ManagedModelAssessments};
 use crate::configurations::{LoadBounds, ResolvedConfigurations};
 use crate::device_lock::DeviceLock;
@@ -474,10 +474,13 @@ impl StoreRuntime {
             task.ended().await;
         }
         self.model_downloads.pause_optimizations().await;
+        // Signal measurement shutdown before gracefully retiring resident workers: retiring a
+        // worker releases `DeviceLock` and notifies `changes`, which would otherwise wake
+        // `measurement::run()` into a blocking `read_stored()` pass before shutdown arrives.
+        self.measurement_shutdown_tx.send_replace(true);
         self.assessments.shutdown();
         self.candidates.shutdown();
-        self.instances.shutdown();
-        self.measurement_shutdown_tx.send_replace(true);
+        self.instances.shutdown().await;
         if let Some(owner) = self.measurement_owner.lock().await.take() {
             owner.ended().await;
         }
@@ -492,15 +495,44 @@ impl StoreRuntime {
     }
 }
 
+/// RAII marker for the post-shutdown / pre-install swap window inside
+/// [`SwappableRuntime::commit_swap`].
+///
+/// While active, `swapping` holds the monotonic instances snapshot revision served to polling
+/// `instances()` callers while the outgoing runtime's residency actor is stopped and the
+/// replacement runtime is activating (or recovering). Clearing via `Drop` ensures waiters can
+/// never remain blocked on error or panic.
+struct SwapGuard<'a> {
+    swapping: &'a watch::Sender<Option<u64>>,
+}
+
+impl<'a> SwapGuard<'a> {
+    fn enter(swapping: &'a watch::Sender<Option<u64>>, revision: u64) -> Self {
+        swapping.send_replace(Some(revision));
+        Self { swapping }
+    }
+}
+
+impl Drop for SwapGuard<'_> {
+    fn drop(&mut self) {
+        self.swapping.send_if_modified(|state| state.take().is_some());
+    }
+}
+
 struct SwappableRuntimeInner {
     config: StoreRuntimeConfig,
     /// Single owner for the live idle-unload timeout shared across every runtime generation.
     idle_timeout: Arc<RwLock<Option<std::time::Duration>>>,
     current: RwLock<Arc<StoreRuntime>>,
     swap_gate: Mutex<()>,
+    /// `Some(mid_swap_revision)` while `commit_swap` has shut down `old` and has not yet
+    /// installed the replacement (or recovered) runtime.
+    swapping: watch::Sender<Option<u64>>,
     generation_tx: watch::Sender<u64>,
     generation_counter: AtomicU64,
     settled_measurements: std::sync::Mutex<std::collections::HashMap<SettledMeasurementKey, Measurements>>,
+    floor_watcher_shutdown: watch::Sender<bool>,
+    floor_watcher: Mutex<Option<Owner>>,
     #[cfg(test)]
     test_hooks: std::sync::Mutex<Option<Arc<SwapTestHooks>>>,
 }
@@ -556,18 +588,232 @@ impl SwappableRuntime {
             limit_diagnostics,
         )
         .await?;
+        let (swapping, _) = watch::channel(None);
         let (generation_tx, _) = watch::channel(0u64);
-        Ok(Self(Arc::new(SwappableRuntimeInner {
+        let (floor_watcher_shutdown, floor_watcher_shutdown_rx) = watch::channel(false);
+        let swappable = Self(Arc::new(SwappableRuntimeInner {
             config,
             idle_timeout,
             current: RwLock::new(Arc::new(runtime)),
             swap_gate: Mutex::new(()),
+            swapping,
             generation_tx,
             generation_counter: AtomicU64::new(0),
             settled_measurements: std::sync::Mutex::new(std::collections::HashMap::new()),
+            floor_watcher_shutdown,
+            floor_watcher: Mutex::new(None),
             #[cfg(test)]
             test_hooks: std::sync::Mutex::new(None),
-        })))
+        }));
+        let watcher = swappable.spawn_floor_watcher(floor_watcher_shutdown_rx);
+        *swappable.0.floor_watcher.lock().await = Some(watcher);
+        Ok(swappable)
+    }
+
+    fn spawn_floor_watcher(&self, mut shutdown: watch::Receiver<bool>) -> Owner {
+        enum WaitOutcome {
+            Shutdown,
+            GenerationChanged,
+            MeasurementChanged,
+            MeasurementClosed,
+        }
+
+        let weak = Arc::downgrade(&self.0);
+        let mut generation = self.0.generation_tx.subscribe();
+        let mut measurement = self.active().measurement.clone();
+        magnitude_service_utils::owner::spawn(
+            "the floor-probe disqualification watcher",
+            async move {
+                loop {
+                    let check_now = {
+                        let status = measurement.borrow();
+                        status.unavailable_reason().is_some()
+                            || status.measurements.stage() == measurement::Stage::Settled
+                    };
+                    if check_now {
+                        let Some(inner) = weak.upgrade() else {
+                            return;
+                        };
+                        SwappableRuntime(inner)
+                            .recover_floor_disqualified_devices()
+                            .await;
+                    }
+                    let outcome = tokio::select! {
+                        biased;
+                        _ = shutdown.wait_for(|shutting_down| *shutting_down) => WaitOutcome::Shutdown,
+                        changed = generation.changed() => {
+                            if changed.is_err() {
+                                WaitOutcome::Shutdown
+                            } else {
+                                WaitOutcome::GenerationChanged
+                            }
+                        }
+                        changed = measurement.changed() => {
+                            if changed.is_err() {
+                                WaitOutcome::MeasurementClosed
+                            } else {
+                                WaitOutcome::MeasurementChanged
+                            }
+                        }
+                    };
+                    match outcome {
+                        WaitOutcome::Shutdown => return,
+                        WaitOutcome::MeasurementChanged => {}
+                        WaitOutcome::GenerationChanged => {
+                            let Some(inner) = weak.upgrade() else {
+                                return;
+                            };
+                            measurement = SwappableRuntime(inner).active().measurement.clone();
+                        }
+                        WaitOutcome::MeasurementClosed => {
+                            // Outgoing runtime shut down during a swap; wait for the
+                            // replacement generation or watcher shutdown.
+                            let next = tokio::select! {
+                                biased;
+                                _ = shutdown.wait_for(|shutting_down| *shutting_down) => WaitOutcome::Shutdown,
+                                changed = generation.changed() => {
+                                    if changed.is_err() {
+                                        WaitOutcome::Shutdown
+                                    } else {
+                                        WaitOutcome::GenerationChanged
+                                    }
+                                }
+                            };
+                            match next {
+                                WaitOutcome::GenerationChanged => {
+                                    let Some(inner) = weak.upgrade() else {
+                                        return;
+                                    };
+                                    measurement =
+                                        SwappableRuntime(inner).active().measurement.clone();
+                                }
+                                _ => return,
+                            }
+                        }
+                    }
+                }
+            },
+        )
+    }
+
+    /// Re-discover hardware and live-swap to fallback devices when any active
+    /// serving executor fails a mandatory floor probe (e.g. `compute_numerics`
+    /// or `logical_subgroup_ops`) during background first-boot probing (#717,
+    /// #749, #757).
+    async fn recover_floor_disqualified_devices(&self) {
+        let _guard = self.0.swap_gate.lock().await;
+        let old = self.active();
+        let disqualified = {
+            let topology = old.catalog.topology();
+            let active = old.serving_device.active_selectors().to_vec();
+            magnitude_service_utils::blocking::run(move || {
+                disqualified_active_executors(&topology, &active, &*seismic::ProgramStore::user())
+            })
+            .await
+        };
+        if disqualified.is_empty() {
+            return;
+        }
+        for (selector, reason) in &disqualified {
+            tracing::warn!(
+                device = %selector,
+                reason = %reason,
+                "active serving device failed mandatory floor probe; disqualifying and falling back"
+            );
+        }
+        let refresh_result = {
+            let inventory = Arc::clone(old.catalog.inventory());
+            magnitude_service_utils::blocking::run(move || inventory.refresh()).await
+        };
+        if let Err(error) = refresh_result {
+            tracing::error!(
+                %error,
+                "failed to refresh hardware topology after floor probe failure"
+            );
+            return;
+        }
+        let preference = old.serving_device.as_preference();
+        let prepared = match PreparedStructure::build(
+            old.served_store(),
+            Some(Arc::clone(&old.model_downloads)),
+            None,
+            Some(preference),
+            old.limit_diagnostics.clone(),
+        )
+        .await
+        {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                tracing::error!(
+                    %error,
+                    "failed to prepare fallback runtime after floor probe disqualification"
+                );
+                return;
+            }
+        };
+        if prepared.serving_device.active_selectors() == old.serving_device.active_selectors() {
+            tracing::warn!(
+                devices = ?old.serving_device.active_selectors(),
+                "topology refresh after floor probe failure left active serving devices unchanged; skipping swap"
+            );
+            return;
+        }
+        let instances_snapshot = old.instances.instances().await.ok();
+        if let Some(snapshot) = &instances_snapshot {
+            for instance in &snapshot.instances {
+                if matches!(
+                    instance.lifecycle,
+                    ModelInstanceLifecycle::Loading { .. } | ModelInstanceLifecycle::Ready { .. }
+                ) {
+                    let _ = old.instances.stop_instance(instance.id.clone()).await;
+                }
+            }
+        }
+        let final_revision = old
+            .instances
+            .instances()
+            .await
+            .map(|snapshot| snapshot.revision)
+            .unwrap_or_else(|_| instances_snapshot.map_or(0, |snapshot| snapshot.revision));
+        let previous_devices: Vec<String> = old
+            .serving_device
+            .active_selectors()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let next_devices: Vec<String> = prepared
+            .serving_device
+            .active_selectors()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        match self
+            .commit_swap(
+                &old,
+                prepared,
+                false,
+                true,
+                final_revision,
+                "Failed to switch to fallback device after floor probe failure",
+            )
+            .await
+        {
+            Ok(_) => {
+                tracing::info!(
+                    previous_devices = ?previous_devices,
+                    fallback_devices = ?next_devices,
+                    "switched serving runtime to fallback device after floor probe disqualification"
+                );
+            }
+            Err(error) => {
+                tracing::error!(
+                    %error,
+                    previous_devices = ?previous_devices,
+                    fallback_devices = ?next_devices,
+                    "failed to swap to fallback device after floor probe disqualification"
+                );
+            }
+        }
     }
 
     fn active(&self) -> Arc<StoreRuntime> {
@@ -578,6 +824,16 @@ impl SwappableRuntime {
                 .read()
                 .expect("swappable runtime lock poisoned"),
         )
+    }
+
+    /// Returns the active [`StoreRuntime`], waiting for any in-flight post-shutdown swap window
+    /// to install the replacement runtime before returning. Zero-cost fast path when idle.
+    async fn ready(&self) -> Arc<StoreRuntime> {
+        if self.0.swapping.borrow().is_some() {
+            let mut swapping = self.0.swapping.subscribe();
+            let _ = swapping.wait_for(|state| state.is_none()).await;
+        }
+        self.active()
     }
 
     /// Runs a multi-step runtime mutation in a detached Tokio task so dropping the caller's HTTP
@@ -607,6 +863,11 @@ impl SwappableRuntime {
             .generation_counter
             .fetch_add(1, Ordering::AcqRel)
             .saturating_add(1);
+        // Clear the swapping state after `current` is replaced and before notifying SSE
+        // watchers so every waiter and reacting client immediately observes the new runtime.
+        self.0
+            .swapping
+            .send_if_modified(|state| state.take().is_some());
         self.0.generation_tx.send_replace(next_generation);
         next
     }
@@ -631,7 +892,8 @@ impl SwappableRuntime {
         old_instances_revision: u64,
         failure_context: &str,
     ) -> Result<Arc<StoreRuntime>, InventoryError> {
-        let next_revision = old_instances_revision.saturating_add(1);
+        let mid_swap_revision = old_instances_revision.saturating_add(1);
+        let next_revision = mid_swap_revision.saturating_add(1);
         let next_local_generation = if reuse_downloads {
             old.model_variants.local_generation().saturating_add(1)
         } else {
@@ -639,6 +901,7 @@ impl SwappableRuntime {
         };
         let fallback_hub_token = old.inventory.hub_token();
         let fallback_device_preference = old.serving_device.as_preference();
+        let _swap_guard = SwapGuard::enter(&self.0.swapping, mid_swap_revision);
         if reuse_downloads {
             old.shutdown_compute().await;
         } else {
@@ -764,6 +1027,10 @@ impl SwappableRuntime {
     }
 
     pub async fn shutdown(&self) {
+        self.0.floor_watcher_shutdown.send_replace(true);
+        if let Some(watcher) = self.0.floor_watcher.lock().await.take() {
+            watcher.ended().await;
+        }
         let _guard = self.0.swap_gate.lock().await;
         let active = self.active();
         active.shutdown().await;
@@ -825,6 +1092,27 @@ impl SwappableRuntime {
             },
         ))
     }
+}
+
+/// Active serving executors that are currently `Available` in `topology` but
+/// now fail a mandatory floor probe in `probes` (e.g. `compute_numerics` or
+/// `logical_subgroup_ops` stored by the background measurement worker).
+fn disqualified_active_executors(
+    topology: &seismic::DeviceTopology,
+    active: &[seismic::ExecutorSelector],
+    probes: &dyn seismic::ArtifactStore,
+) -> Vec<(seismic::ExecutorSelector, String)> {
+    active
+        .iter()
+        .filter_map(|&selector| {
+            let executor = topology.resolve(selector)?;
+            if !matches!(executor.availability(), seismic::Availability::Available) {
+                return None;
+            }
+            let reason = seismic::probe_floor_failure(topology, executor, probes)?;
+            Some((selector, reason))
+        })
+        .collect()
 }
 
 /// Validates and resolves a requested model store root before opening it.
@@ -1142,10 +1430,23 @@ impl ModelIdleTimeoutController for SwappableRuntime {
             .idle_timeout
             .write()
             .expect("idle timeout lock poisoned") = next;
-        let active = self.active();
+        let runtime = self.clone();
         Box::pin(async move {
-            active.instances.refresh_idle_timeout().await?;
-            Ok(timeout)
+            loop {
+                let active = runtime.ready().await;
+                let generation = runtime.0.generation_counter.load(Ordering::Acquire);
+                match active.instances.refresh_idle_timeout().await {
+                    Ok(()) => return Ok(timeout),
+                    Err(error) => {
+                        if runtime.0.swapping.borrow().is_some()
+                            || runtime.0.generation_counter.load(Ordering::Acquire) != generation
+                        {
+                            continue;
+                        }
+                        return Err(error);
+                    }
+                }
+            }
         })
     }
 }
@@ -1505,8 +1806,9 @@ impl LocalModels for SwappableRuntime {
         &self,
         configuration: LocalModelsConfiguration,
     ) -> BoxFuture<'_, Result<LocalModelsConfiguration, InventoryError>> {
-        let active = self.active();
+        let runtime = self.clone();
         Self::run_detached(async move {
+            let active = runtime.ready().await;
             let previous_config = active.model_services.local.configuration().await.ok();
             let previous_contexts: std::collections::BTreeMap<ModelId, ContextChoice> =
                 previous_config
@@ -1603,22 +1905,38 @@ impl LocalModels for SwappableRuntime {
     }
 
     fn refresh_local(&self) -> BoxFuture<'_, Result<LocalModelsResponse, InventoryError>> {
-        let active = self.active();
-        Box::pin(async move { active.model_services.local.refresh_local().await })
+        let runtime = self.clone();
+        Box::pin(async move { runtime.ready().await.model_services.local.refresh_local().await })
     }
 
     fn remove_local(
         &self,
         model_id: &ModelId,
     ) -> BoxFuture<'_, Result<LocalModelRemoval, InventoryError>> {
-        let active = self.active();
+        let runtime = self.clone();
         let model_id = model_id.clone();
-        Box::pin(async move { active.model_services.local.remove_local(&model_id).await })
+        Box::pin(async move {
+            runtime
+                .ready()
+                .await
+                .model_services
+                .local
+                .remove_local(&model_id)
+                .await
+        })
     }
 
     fn prune_drafters(&self) -> BoxFuture<'_, Result<DrafterPruning, InventoryError>> {
-        let active = self.active();
-        Box::pin(async move { active.model_services.local.prune_drafters().await })
+        let runtime = self.clone();
+        Box::pin(async move {
+            runtime
+                .ready()
+                .await
+                .model_services
+                .local
+                .prune_drafters()
+                .await
+        })
     }
 
     fn watch_local(&self) -> BoxStream<'static, ModelDomainInvalidation> {
@@ -1648,8 +1966,8 @@ impl ModelDownloads for SwappableRuntime {
         &self,
         request: StartModelDownloadRequest,
     ) -> BoxFuture<'_, Result<StartModelDownloadResponse, InventoryError>> {
-        let active = self.active();
-        Box::pin(async move { active.model_downloads.start(request).await })
+        let runtime = self.clone();
+        Box::pin(async move { runtime.ready().await.model_downloads.start(request).await })
     }
 
     fn list(&self) -> BoxFuture<'_, Result<ModelDownloadsResponse, InventoryError>> {
@@ -1658,18 +1976,25 @@ impl ModelDownloads for SwappableRuntime {
     }
 
     fn cancel(&self, id: &ModelDownloadId) -> BoxFuture<'_, Result<ModelDownload, InventoryError>> {
-        let active = self.active();
+        let runtime = self.clone();
         let id = id.clone();
-        Box::pin(async move { active.model_downloads.cancel(&id).await })
+        Box::pin(async move { runtime.ready().await.model_downloads.cancel(&id).await })
     }
 
     fn acknowledge_failure(
         &self,
         id: &ModelDownloadId,
     ) -> BoxFuture<'_, Result<ModelDownload, InventoryError>> {
-        let active = self.active();
+        let runtime = self.clone();
         let id = id.clone();
-        Box::pin(async move { active.model_downloads.acknowledge_failure(&id).await })
+        Box::pin(async move {
+            runtime
+                .ready()
+                .await
+                .model_downloads
+                .acknowledge_failure(&id)
+                .await
+        })
     }
 
     fn watch(&self) -> BoxStream<'static, ModelDownloadsInvalidation> {
@@ -1686,32 +2011,46 @@ impl ModelCandidates for SwappableRuntime {
         request: CandidateInspectionRequest,
         progress: CandidateInspectionProgressSink,
     ) -> BoxFuture<'_, Result<CandidateInspection, InventoryError>> {
-        let active = self.active();
-        Box::pin(async move { active.candidates.inspect_with_progress(request, progress).await })
+        let runtime = self.clone();
+        Box::pin(async move {
+            runtime
+                .ready()
+                .await
+                .candidates
+                .inspect_with_progress(request, progress)
+                .await
+        })
     }
 
     fn drafters(
         &self,
         request: DrafterCandidatesRequest,
     ) -> BoxFuture<'_, Result<DrafterCandidatesResponse, InventoryError>> {
-        let active = self.active();
-        Box::pin(async move { active.candidates.drafters(request).await })
+        let runtime = self.clone();
+        Box::pin(async move { runtime.ready().await.candidates.drafters(request).await })
     }
 
     fn contexts(
         &self,
         request: ContextCandidatesRequest,
     ) -> BoxFuture<'_, Result<ContextCandidatesResponse, InventoryError>> {
-        let active = self.active();
-        Box::pin(async move { active.candidates.contexts(request).await })
+        let runtime = self.clone();
+        Box::pin(async move { runtime.ready().await.candidates.contexts(request).await })
     }
 
     fn assess_candidate(
         &self,
         candidate: ModelCandidate,
     ) -> BoxFuture<'_, Result<ModelAssessment, InventoryError>> {
-        let active = self.active();
-        Box::pin(async move { active.candidates.assess_candidate(candidate).await })
+        let runtime = self.clone();
+        Box::pin(async move {
+            runtime
+                .ready()
+                .await
+                .candidates
+                .assess_candidate(candidate)
+                .await
+        })
     }
 }
 
@@ -1727,32 +2066,39 @@ impl HuggingFaceModelCatalog for SwappableRuntime {
         &self,
         request: HuggingFaceModelSearchRequest,
     ) -> BoxFuture<'_, Result<HuggingFaceModelSearchResults, InventoryError>> {
-        let active = self.active();
-        Box::pin(async move { active.hugging_face.search(request).await })
+        let runtime = self.clone();
+        Box::pin(async move { runtime.ready().await.hugging_face.search(request).await })
     }
 
     fn check(
         &self,
         request: HuggingFaceRepositoryCheckRequest,
     ) -> BoxFuture<'_, Result<HuggingFaceRepositoryCheck, InventoryError>> {
-        let active = self.active();
-        Box::pin(async move { active.hugging_face.check(request).await })
+        let runtime = self.clone();
+        Box::pin(async move { runtime.ready().await.hugging_face.check(request).await })
     }
 
     fn resolve(
         &self,
         request: HuggingFaceRepositoryRequest,
     ) -> BoxFuture<'_, Result<HuggingFaceRepositorySnapshot, InventoryError>> {
-        let active = self.active();
-        Box::pin(async move { active.hugging_face.resolve(request).await })
+        let runtime = self.clone();
+        Box::pin(async move { runtime.ready().await.hugging_face.resolve(request).await })
     }
 
     fn configure_credential(
         &self,
         credential: HuggingFaceCredential,
     ) -> BoxFuture<'_, Result<(), InventoryError>> {
-        let active = self.active();
-        Box::pin(async move { active.hugging_face.configure_credential(credential).await })
+        let runtime = self.clone();
+        Box::pin(async move {
+            runtime
+                .ready()
+                .await
+                .hugging_face
+                .configure_credential(credential)
+                .await
+        })
     }
 }
 
@@ -1761,29 +2107,65 @@ impl ModelInstanceController for SwappableRuntime {
         &self,
         model_id: String,
     ) -> BoxFuture<'_, Result<ModelLoadPlan, InventoryError>> {
-        let active = self.active();
-        Box::pin(async move { active.instances.preview_load(model_id).await })
+        let runtime = self.clone();
+        Box::pin(async move { runtime.ready().await.instances.preview_load(model_id).await })
     }
 
     fn ensure_resident(
         &self,
         model_id: String,
     ) -> BoxFuture<'_, Result<ModelInstance, InventoryError>> {
-        let active = self.active();
-        Box::pin(async move { active.instances.ensure_resident(model_id).await })
+        let runtime = self.clone();
+        Box::pin(async move {
+            runtime
+                .ready()
+                .await
+                .instances
+                .ensure_resident(model_id)
+                .await
+        })
     }
 
     fn stop_instance(
         &self,
         instance_id: ModelInstanceId,
     ) -> BoxFuture<'_, Result<(), InventoryError>> {
-        let active = self.active();
-        Box::pin(async move { active.instances.stop_instance(instance_id).await })
+        let runtime = self.clone();
+        Box::pin(async move {
+            runtime
+                .ready()
+                .await
+                .instances
+                .stop_instance(instance_id)
+                .await
+        })
     }
 
     fn instances(&self) -> BoxFuture<'_, Result<ModelInstancesSnapshot, InventoryError>> {
-        let active = self.active();
-        Box::pin(async move { active.instances.instances().await })
+        let runtime = self.clone();
+        Box::pin(async move {
+            loop {
+                if let Some(revision) = *runtime.0.swapping.borrow() {
+                    return Ok(ModelInstancesSnapshot {
+                        revision,
+                        instances: Vec::new(),
+                    });
+                }
+                let generation = runtime.0.generation_counter.load(Ordering::Acquire);
+                let active = runtime.active();
+                match active.instances.instances().await {
+                    Ok(snapshot) => return Ok(snapshot),
+                    Err(error) => {
+                        if runtime.0.swapping.borrow().is_some()
+                            || runtime.0.generation_counter.load(Ordering::Acquire) != generation
+                        {
+                            continue;
+                        }
+                        return Err(error);
+                    }
+                }
+            }
+        })
     }
 
     fn watch_instances(&self) -> BoxStream<'static, ModelInstancesInvalidation> {
@@ -1800,9 +2182,16 @@ impl ServedModels for SwappableRuntime {
         model: Option<&str>,
         progress: Option<LoadProgress>,
     ) -> BoxFuture<'_, Result<BoundInvocation, ServingError>> {
-        let active = self.active();
+        let runtime = self.clone();
         let model = model.map(str::to_owned);
-        Box::pin(async move { active.serving.invoke(model.as_deref(), progress).await })
+        Box::pin(async move {
+            runtime
+                .ready()
+                .await
+                .serving
+                .invoke(model.as_deref(), progress)
+                .await
+        })
     }
 
     fn host(
@@ -1813,7 +2202,7 @@ impl ServedModels for SwappableRuntime {
             Inference(Option<String>),
             Exact(String),
         }
-        let active = self.active();
+        let runtime = self.clone();
         let owned = match lookup {
             ModelLookup::Inference(model) => OwnedLookup::Inference(model.map(str::to_owned)),
             ModelLookup::Exact(model) => OwnedLookup::Exact(model.to_owned()),
@@ -1823,7 +2212,7 @@ impl ServedModels for SwappableRuntime {
                 OwnedLookup::Inference(model) => ModelLookup::Inference(model.as_deref()),
                 OwnedLookup::Exact(model) => ModelLookup::Exact(model.as_str()),
             };
-            active.serving.host(lookup).await
+            runtime.ready().await.serving.host(lookup).await
         })
     }
 }
@@ -2057,6 +2446,10 @@ mod tests {
         assert!(matches!(err, InventoryError::Internal(_)));
         clear_test_hooks(&runtime);
 
+        assert!(
+            runtime.0.swapping.borrow().is_none(),
+            "swapping state must be cleared after failed-activation recovery"
+        );
         // Even after activation failed post-shutdown, the runtime must have recovered cleanly
         // rather than leaving the shut-down runtime installed.
         runtime
@@ -2297,5 +2690,264 @@ mod tests {
         assert_eq!(runtime.active().catalog.topology().revision(), rev_before);
 
         runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn mid_swap_instances_and_compute_calls_do_not_500_during_set_devices() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (runtime, _) = test_swappable_runtime(&temp).await;
+        let initial = HardwareDeviceController::current(&runtime)
+            .await
+            .expect("initial device selection");
+        let initial_rev = runtime.instances().await.expect("initial instances").revision;
+
+        let hooks = install_test_hooks(&runtime, false);
+        let target = SetHardwareDevicesRequest {
+            mode: DeviceSelectionMode::Custom,
+            device_ids: vec![initial.device_ids[0].clone()],
+        };
+        let swap_task = tokio::spawn({
+            let runtime = runtime.clone();
+            async move { runtime.set_devices(target).await }
+        });
+
+        hooks.after_shutdown_entered.notified().await;
+
+        // Polling GET /api/v1/instances mid-swap must return 200 OK immediately with an empty
+        // instance list and strictly monotonic revision rather than 500 ("model residency owner stopped").
+        let mid_snapshot = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            runtime.instances(),
+        )
+        .await
+        .expect("mid-swap instances() must return immediately without blocking")
+        .expect("mid-swap instances() must not return 500 / owner_stopped");
+        assert!(mid_snapshot.instances.is_empty());
+        assert!(
+            mid_snapshot.revision > initial_rev,
+            "mid-swap revision ({}) must advance past pre-swap revision ({initial_rev})",
+            mid_snapshot.revision
+        );
+
+        // Read-only hardware & assessments snapshots must also succeed cleanly mid-swap.
+        HardwareProvider::snapshot(&runtime)
+            .await
+            .expect("mid-swap hardware snapshot must succeed");
+        ModelAssessments::snapshot(&runtime)
+            .await
+            .expect("mid-swap assessments snapshot must succeed");
+
+        // Compute-bound operations arriving mid-swap must wait for the new runtime instead of
+        // hitting the shut-down outgoing residency actor.
+        let stop_task = tokio::spawn({
+            let runtime = runtime.clone();
+            async move {
+                runtime
+                    .stop_instance(ModelInstanceId("missing".to_owned()))
+                    .await
+            }
+        });
+        let timeout_task = tokio::spawn({
+            let runtime = runtime.clone();
+            async move {
+                ModelIdleTimeoutController::set_idle_timeout(
+                    &runtime,
+                    ModelIdleTimeout {
+                        minutes: std::num::NonZeroU16::new(30),
+                    },
+                )
+                .await
+            }
+        });
+        let invoke_task = tokio::spawn({
+            let runtime = runtime.clone();
+            async move { ServedModels::invoke(&runtime, None, None).await }
+        });
+        let preview_task = tokio::spawn({
+            let runtime = runtime.clone();
+            async move { runtime.preview_load("missing-model".to_owned()).await }
+        });
+
+        // Give spawned tasks a moment to reach the swap barrier; none may fail with owner_stopped.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            !stop_task.is_finished(),
+            "stop_instance should wait for swap completion instead of failing against old runtime"
+        );
+        assert!(
+            !timeout_task.is_finished(),
+            "set_idle_timeout should wait for swap completion instead of failing against old runtime"
+        );
+        assert!(
+            !invoke_task.is_finished(),
+            "ServedModels::invoke should wait for swap completion instead of failing against old runtime"
+        );
+        assert!(
+            !preview_task.is_finished(),
+            "preview_load should wait for swap completion instead of running against old runtime"
+        );
+
+        hooks.after_shutdown_release.notify_one();
+        clear_test_hooks(&runtime);
+
+        let swapped = swap_task
+            .await
+            .expect("swap task join")
+            .expect("set_devices swap must succeed");
+        assert_eq!(swapped.mode, DeviceSelectionMode::Custom);
+
+        stop_task
+            .await
+            .expect("stop task join")
+            .expect("stop_instance after swap must succeed idempotently without owner_stopped");
+        let timeout_res = timeout_task
+            .await
+            .expect("timeout task join")
+            .expect("set_idle_timeout after swap must succeed");
+        assert_eq!(timeout_res.minutes, std::num::NonZeroU16::new(30));
+        let invoke_err = invoke_task
+            .await
+            .expect("invoke task join")
+            .err()
+            .expect("invoke(None) with no loaded model should return Err");
+        assert!(
+            matches!(
+                invoke_err,
+                ServingError::Model(magnitude_serving::ModelUnavailable::NotFound(_))
+            ),
+            "invoke(None) with no loaded model should return NotFound, got: {invoke_err:?}"
+        );
+        let preview_res = preview_task.await.expect("preview task join");
+        assert!(
+            matches!(preview_res, Err(InventoryError::NotFound(_))),
+            "preview_load for missing model should return NotFound, got: {preview_res:?}"
+        );
+
+        let after_snapshot = runtime
+            .instances()
+            .await
+            .expect("post-swap instances must succeed");
+        assert!(
+            after_snapshot.revision > mid_snapshot.revision,
+            "post-swap revision ({}) must advance past mid-swap revision ({})",
+            after_snapshot.revision,
+            mid_snapshot.revision
+        );
+
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn mid_swap_instances_and_compute_calls_do_not_500_during_set_root() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (runtime, _) = test_swappable_runtime(&temp).await;
+        let root_b = temp.path().join("models-b");
+        let initial_rev = runtime.instances().await.expect("initial instances").revision;
+
+        let hooks = install_test_hooks(&runtime, false);
+        let swap_task = tokio::spawn({
+            let runtime = runtime.clone();
+            let root = root_b.to_string_lossy().into_owned();
+            async move { runtime.set_root(SetModelStoreRequest { root }).await }
+        });
+
+        hooks.after_shutdown_entered.notified().await;
+
+        let mid_snapshot = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            runtime.instances(),
+        )
+        .await
+        .expect("mid-swap instances() must return immediately")
+        .expect("mid-swap instances() must not 500 during set_root");
+        assert!(mid_snapshot.instances.is_empty());
+        assert!(mid_snapshot.revision > initial_rev);
+
+        // ModelDownloads::list must remain readable mid-swap.
+        ModelDownloads::list(&runtime)
+            .await
+            .expect("mid-swap downloads list must succeed");
+
+        let timeout_task = tokio::spawn({
+            let runtime = runtime.clone();
+            async move {
+                ModelIdleTimeoutController::set_idle_timeout(
+                    &runtime,
+                    ModelIdleTimeout {
+                        minutes: std::num::NonZeroU16::new(20),
+                    },
+                )
+                .await
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            !timeout_task.is_finished(),
+            "set_idle_timeout should wait for set_root swap completion"
+        );
+
+        hooks.after_shutdown_release.notify_one();
+        clear_test_hooks(&runtime);
+
+        swap_task
+            .await
+            .expect("set_root join")
+            .expect("set_root must succeed");
+        let timeout_res = timeout_task
+            .await
+            .expect("timeout task join")
+            .expect("set_idle_timeout must succeed after set_root");
+        assert_eq!(timeout_res.minutes, std::num::NonZeroU16::new(20));
+
+        let after_snapshot = runtime
+            .instances()
+            .await
+            .expect("post-swap instances must succeed");
+        assert!(after_snapshot.revision > mid_snapshot.revision);
+
+        runtime.shutdown().await;
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn disqualified_active_executors_detects_failed_vulkan_floor_probe_and_ignores_unavailable_or_cpu() {
+        let mut reports = seismic::fixtures::ryzen_igpu_and_rtx4070();
+        let topology = seismic::fixtures::topology(&reports);
+        let store = seismic::MemoryStore::default();
+        let gpus: Vec<_> = topology
+            .executors()
+            .iter()
+            .filter(|e| e.backend() == seismic::BackendName::Vulkan)
+            .collect();
+        assert_eq!(gpus.len(), 2);
+        let bad_gpu = gpus[0];
+        let good_gpu = gpus[1];
+        let active = vec![bad_gpu.selector(), good_gpu.selector(), seismic::ExecutorSelector::HostCpu];
+
+        // No stored probe failures -> nothing disqualified.
+        assert!(disqualified_active_executors(&topology, &active, &store).is_empty());
+
+        // Store a compute_numerics failure on bad_gpu -> detected immediately; good_gpu and CPU untouched.
+        let bad_id = topology.executor_identity(bad_gpu.id()).unwrap();
+        let detail = "gemv bfly row 0: got -1.1972498e4 (clst -1.1972498e4), expected -3.6859227e1 (32 mismatches)";
+        seismic::store_vulkan_probes_for_test(
+            &store,
+            &bad_id,
+            &[(
+                "compute_numerics",
+                seismic::device::ProbeResult::Unanswerable(detail.into()),
+            )],
+        );
+        let disqualified = disqualified_active_executors(&topology, &active, &store);
+        assert_eq!(disqualified.len(), 1);
+        assert_eq!(disqualified[0].0, bad_gpu.selector());
+        assert!(disqualified[0].1.contains("compute_numerics"));
+        assert!(disqualified[0].1.contains("gemv bfly row 0"));
+
+        // Once topology has been refreshed with bad_gpu marked unavailable, it is no longer
+        // flagged as needing another refresh/swap.
+        reports.vulkan[0].floor = Err(disqualified[0].1.clone());
+        let refreshed = seismic::fixtures::topology(&reports);
+        assert!(disqualified_active_executors(&refreshed, &active, &store).is_empty());
     }
 }

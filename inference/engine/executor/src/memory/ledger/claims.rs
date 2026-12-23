@@ -91,8 +91,45 @@ impl Ledger {
             bytes,
             recurrent_bytes,
             exact_alloc: None,
+            prefix_transfer: (0, 0),
             of: |_| true,
             budget: AdmitBudget::Store,
+            within_boundary: false,
+            allow_guarantee: true,
+        })?;
+        Ok(Claim::held(self.clone(), id, kind))
+    }
+
+    /// Hold `bytes` of committed memory of `kind` strictly within
+    /// [`Estimate::admission_reserve_ceiling`] (`bank_hold_ceiling()` on
+    /// discrete stores, `budget()` on unified/host stores) while reclaiming
+    /// every cache kind *except* [`CacheKind::Bank`].
+    ///
+    /// Used by shrinkable/splittable 1-place `GroupClass` prefill arenas when
+    /// an elastic expert bank is 100% resident (`all_whole_published()`), so a
+    /// prefill overshoot below the discrete reserve ceiling refuses cleanly
+    /// (`Err(Short)` -> `ShrinkPrefill` / `Split`) instead of evicting the
+    /// whole bank out of `RunStage::Resident` into SSD streaming.
+    pub fn claim_within_reserve_excluding_bank(
+        &self,
+        claiming: &Claiming,
+        kind: CommittedKind,
+        bytes: u64,
+    ) -> Result<Claim, Short> {
+        claiming.of_scope(&self.store.changes);
+        assert!(
+            !matches!(kind, CommittedKind::Request(_) | CommittedKind::Grant(_)),
+            "a {kind:?} claim is taken by its own path"
+        );
+        let id = self.admit_or_reclaim(AdmitPolicy {
+            at: None,
+            kind,
+            bytes,
+            recurrent_bytes: 0,
+            exact_alloc: None,
+            prefix_transfer: (0, 0),
+            of: |ck| ck != CacheKind::Bank,
+            budget: AdmitBudget::Reserve,
             within_boundary: false,
             allow_guarantee: true,
         })?;
@@ -123,7 +160,23 @@ impl Ledger {
     /// For a request's state, which is reserved by its own path.
     pub fn claim_units(&self, claiming: &Claiming, kind: CommittedKind, unit: NonZeroU64, most: u64) -> (Claim, u64) {
         claiming.of_scope(&self.store.changes);
-        let (id, units) = self.admit_units(kind, unit, most);
+        let (id, units) = self.admit_units(kind, unit, most, true);
+        (Claim::held(self.clone(), id, kind), units)
+    }
+
+    /// Like [`Self::claim_units`], bounded by
+    /// [`Estimate::admission_reserve_ceiling`] and excluding
+    /// [`CacheKind::Bank`] from yielding candidates so optional multi-place
+    /// `GroupClass` never evicts a 100%-resident expert bank.
+    pub fn claim_units_excluding_bank(
+        &self,
+        claiming: &Claiming,
+        kind: CommittedKind,
+        unit: NonZeroU64,
+        most: u64,
+    ) -> (Claim, u64) {
+        claiming.of_scope(&self.store.changes);
+        let (id, units) = self.admit_units(kind, unit, most, false);
         (Claim::held(self.clone(), id, kind), units)
     }
 
@@ -275,6 +328,7 @@ impl Ledger {
                 bytes,
                 recurrent_bytes: 0,
                 exact_alloc: None,
+                prefix_transfer: (0, 0),
                 of: |_| true,
                 budget: AdmitBudget::Store,
                 within_boundary: false,
@@ -307,22 +361,26 @@ impl Ledger {
         // (`HostOverflowReclaimer`), which yields synchronously whenever
         // pinned `HostTier` expands into newly freed driver aperture.
         let reclaim_overflow = matches!(budget, AdmitBudget::Pinned);
-        self.admit_or_reclaim(AdmitPolicy {
-            at: None,
-            kind: CommittedKind::Backing(class),
-            bytes,
-            recurrent_bytes: 0,
-            exact_alloc: None,
-            of: |ck: CacheKind| {
-                ck == CacheKind::Spare
-                    || (reclaim_overflow && ck == CacheKind::Table)
-                    || (reclaim_graph && ck == CacheKind::GraphSlots)
-                    || (reclaim_prefix && ck == CacheKind::Prefix)
+        self.admit_or_reclaim_at(
+            super::relief::ReliefBoundary::BankIdle,
+            AdmitPolicy {
+                at: None,
+                kind: CommittedKind::Backing(class),
+                bytes,
+                recurrent_bytes: 0,
+                exact_alloc: None,
+                prefix_transfer: (0, 0),
+                of: |ck: CacheKind| {
+                    ck == CacheKind::Spare
+                        || (reclaim_overflow && ck == CacheKind::Table)
+                        || (reclaim_graph && ck == CacheKind::GraphSlots)
+                        || (reclaim_prefix && ck == CacheKind::Prefix)
+                },
+                budget,
+                within_boundary: true,
+                allow_guarantee: false,
             },
-            budget,
-            within_boundary: true,
-            allow_guarantee: false,
-        })
+        )
     }
 
     /// Bytes `class`'s pool lacks in pooled holdings before allocating `bytes`
@@ -475,6 +533,7 @@ impl Claim {
                 bytes: lack,
                 recurrent_bytes: 0,
                 exact_alloc: None,
+                prefix_transfer: (0, 0),
                 of: |_| true,
                 budget: AdmitBudget::Store,
                 within_boundary: false,

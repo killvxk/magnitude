@@ -287,6 +287,7 @@ fn pinned_host_budget_clamping_and_per_slot_guard_agree_on_64g_linux_container()
         counted: seismic::Counted { at: t0, lag: Duration::ZERO },
         cold: seismic::ColdPages { machine: 12 * GIB, own: None },
         evicted_anon: 0,
+        swap_used: 0,
         own_reclaimed: None,
         wired: None,
         harm: Some(seismic::Harm { machine: 0, own: 0 }),
@@ -295,6 +296,7 @@ fn pinned_host_budget_clamping_and_per_slot_guard_agree_on_64g_linux_container()
         lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
         user_reserve: 0,
         user_cap: None,
+        commit_headroom: None,
     };
 
     let scope = Ledgers::new();
@@ -381,6 +383,7 @@ fn head_upload_reserve_prevents_host_tier_from_starving_drafter_upload() {
         counted: seismic::Counted { at: t0, lag: Duration::ZERO },
         cold: seismic::ColdPages::default(),
         evicted_anon: 0,
+        swap_used: 0,
         own_reclaimed: None,
         wired: None,
         harm: Some(seismic::Harm { machine: 0, own: 0 }),
@@ -389,6 +392,7 @@ fn head_upload_reserve_prevents_host_tier_from_starving_drafter_upload() {
         lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
         user_reserve: 0,
         user_cap: None,
+        commit_headroom: None,
     };
 
     let scope = Ledgers::new();
@@ -477,6 +481,7 @@ fn tight_ram_swapless_cma_host_clamps_and_guards_host_tier_below_oom() {
         counted: seismic::Counted { at: t0, lag: Duration::ZERO },
         cold: seismic::ColdPages { machine: 0, own: None },
         evicted_anon: 0,
+        swap_used: 0,
         own_reclaimed: None,
         wired: None,
         harm: None,
@@ -485,6 +490,7 @@ fn tight_ram_swapless_cma_host_clamps_and_guards_host_tier_below_oom() {
         lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
         user_reserve: 0,
         user_cap: None,
+        commit_headroom: None,
     };
     ledger.read(ledger.sampled(t0), Reading::host(&post_warmup));
     let landing = ledger
@@ -569,6 +575,7 @@ fn other_cache_jitter_never_shrinks_while_falling_grant_relieves_without_double_
         counted: seismic::Counted { at: start, lag: Duration::ZERO },
         cold: seismic::ColdPages { machine: 0, own: None },
         evicted_anon: 0,
+        swap_used: 0,
         own_reclaimed: None,
         wired: None,
         harm: None,
@@ -577,6 +584,7 @@ fn other_cache_jitter_never_shrinks_while_falling_grant_relieves_without_double_
         lag: now,
         user_reserve: 0,
         user_cap: None,
+        commit_headroom: None,
     };
     let (ledgers, _init) = DeviceLedgers::unified_in(&scope, std::sync::Arc::new(LoadShape { stores: Vec::new() }))
         .read_granted(&Sample::scripted(scope.changes(), init_sample), DeviceGrant::Host);
@@ -734,6 +742,7 @@ fn uma_guarantee_pulse_never_oscillates_bank_slots() {
         counted: seismic::Counted { at, lag: Duration::ZERO },
         cold: seismic::ColdPages { machine: 0, own: None },
         evicted_anon: 0,
+        swap_used: 0,
         own_reclaimed: None,
         wired: Some(seismic::WiredFigures {
             limit: seismic::WiredLimit::OsDefault,
@@ -746,6 +755,7 @@ fn uma_guarantee_pulse_never_oscillates_bank_slots() {
         lag,
         user_reserve: 0,
         user_cap: None,
+        commit_headroom: None,
     };
 
     // Total held at 81 slots = 40.941 GB (17.654 GB committed + 73*319 MB bank cache).
@@ -919,6 +929,7 @@ fn multi_slot_uma_pulse_never_oscillates_and_decays_after_sustained_calm() {
         counted: seismic::Counted { at, lag: Duration::ZERO },
         cold: seismic::ColdPages { machine: 0, own: None },
         evicted_anon: 0,
+        swap_used: 0,
         own_reclaimed: None,
         wired: None,
         harm: None,
@@ -927,6 +938,7 @@ fn multi_slot_uma_pulse_never_oscillates_and_decays_after_sustained_calm() {
         lag,
         user_reserve: 0,
         user_cap: None,
+        commit_headroom: None,
     };
 
     let bank_above_323 = (323 - FLOOR_SLOTS) * SLOT_BYTES;
@@ -1070,6 +1082,7 @@ fn linux_uma_bank_reserves_compaction_floor_and_excludes_cold_reclaimable() {
         counted: seismic::Counted { at, lag: Duration::ZERO },
         cold: seismic::ColdPages { machine: cold_reclaimable, own: Some(0) },
         evicted_anon: 0,
+        swap_used: 0,
         own_reclaimed: None,
         wired: None,
         harm: Some(seismic::Harm { machine: 0, own: 0 }),
@@ -1078,6 +1091,7 @@ fn linux_uma_bank_reserves_compaction_floor_and_excludes_cold_reclaimable() {
         lag,
         user_reserve: 0,
         user_cap: None,
+        commit_headroom: None,
     };
 
     let bank_at = 300u64;
@@ -1218,6 +1232,7 @@ fn linux_uma_bank_guard_reserves_unallocated_prefill_without_double_counting() {
         counted: seismic::Counted { at, lag: Duration::ZERO },
         cold: seismic::ColdPages { machine: cold_reclaimable, own: Some(0) },
         evicted_anon: 0,
+        swap_used: 0,
         own_reclaimed: None,
         wired: None,
         harm: Some(seismic::Harm { machine: 0, own: 0 }),
@@ -1226,6 +1241,7 @@ fn linux_uma_bank_guard_reserves_unallocated_prefill_without_double_counting() {
         lag,
         user_reserve: 0,
         user_cap: None,
+        commit_headroom: None,
     };
 
     let bank_at = 250u64;
@@ -1384,6 +1400,7 @@ fn unwired_uma_single_owner_admission_420_to_421_with_shortlist_graph_yield_and_
         counted: seismic::Counted { at, lag: Duration::ZERO },
         cold: seismic::ColdPages { machine: 0, own: Some(0) },
         evicted_anon: 0,
+        swap_used: 0,
         own_reclaimed: None,
         wired: None,
         harm: Some(seismic::Harm { machine: 0, own: 0 }),
@@ -1392,6 +1409,7 @@ fn unwired_uma_single_owner_admission_420_to_421_with_shortlist_graph_yield_and_
         lag,
         user_reserve: 0,
         user_cap: None,
+        commit_headroom: None,
     };
 
     // Up to `BANK_AT` (420), average bank charge is ~270 MB/slot (~113.4 GB);
@@ -1591,6 +1609,7 @@ fn unwired_uma_guard_credits_own_claim_without_hiding_competing_unbacked() {
         counted: seismic::Counted { at, lag: Duration::ZERO },
         cold: seismic::ColdPages { machine: 0, own: Some(0) },
         evicted_anon: 0,
+        swap_used: 0,
         own_reclaimed: None,
         wired: None,
         harm: Some(seismic::Harm { machine: 0, own: 0 }),
@@ -1599,6 +1618,7 @@ fn unwired_uma_guard_credits_own_claim_without_hiding_competing_unbacked() {
         lag,
         user_reserve: 0,
         user_cap: None,
+        commit_headroom: None,
     };
     let charge = |slots: u64| {
         if slots <= BANK_AT {
@@ -1719,6 +1739,7 @@ fn unwired_uma_binding_cap_reserves_unallocated_prefill_under_abundant_supply() 
         counted: seismic::Counted { at, lag: Duration::ZERO },
         cold: seismic::ColdPages { machine: 0, own: Some(0) },
         evicted_anon: 0,
+        swap_used: 0,
         own_reclaimed: None,
         wired: None,
         harm: Some(seismic::Harm { machine: 0, own: 0 }),
@@ -1727,6 +1748,7 @@ fn unwired_uma_binding_cap_reserves_unallocated_prefill_under_abundant_supply() 
         lag,
         user_reserve: 0,
         user_cap: None,
+        commit_headroom: None,
     };
     let charge = |slots: u64| {
         if slots <= BANK_AT {
@@ -1892,6 +1914,7 @@ fn unwired_uma_settlement_room_counts_records_spare_once_and_survives_critical_t
         counted: seismic::Counted { at, lag: Duration::ZERO },
         cold: seismic::ColdPages { machine: 0, own: Some(0) },
         evicted_anon: 0,
+        swap_used: 0,
         own_reclaimed: None,
         wired: None,
         harm: Some(seismic::Harm { machine: 0, own: 0 }),
@@ -1900,6 +1923,7 @@ fn unwired_uma_settlement_room_counts_records_spare_once_and_survives_critical_t
         lag,
         user_reserve: 0,
         user_cap: None,
+        commit_headroom: None,
     };
     let shape = std::sync::Arc::new(LoadShape { stores: Vec::new() });
     let probe = mk_sample(start, 0, Some(seismic::PressureLevel::Normal));
@@ -1992,6 +2016,7 @@ fn unwired_uma_import_slots_with_demand_prices_tables_and_layout_for_deferred_an
         counted: seismic::Counted { at, lag: Duration::ZERO },
         cold: seismic::ColdPages { machine: 0, own: Some(0) },
         evicted_anon: 0,
+        swap_used: 0,
         own_reclaimed: None,
         wired: None,
         harm: Some(seismic::Harm { machine: 0, own: 0 }),
@@ -2000,6 +2025,7 @@ fn unwired_uma_import_slots_with_demand_prices_tables_and_layout_for_deferred_an
         lag,
         user_reserve: 0,
         user_cap: None,
+        commit_headroom: None,
     };
     let probe = mk_sample(start, 0);
     let expected_reserve = crate::memory::supply::unified_gpu_bank_reserve(probe.reclaim_band, probe.page_bytes, TOTAL);
@@ -2204,6 +2230,7 @@ fn discrete_and_wired_stores_do_not_withhold_prefill_idle_class_and_match_bank_g
         counted: seismic::Counted { at, lag: Duration::ZERO },
         cold: seismic::ColdPages { machine: 0, own: Some(0) },
         evicted_anon: 0,
+        swap_used: 0,
         own_reclaimed: None,
         wired,
         harm: Some(seismic::Harm { machine: 0, own: 0 }),
@@ -2212,6 +2239,7 @@ fn discrete_and_wired_stores_do_not_withhold_prefill_idle_class_and_match_bank_g
         lag,
         user_reserve: 0,
         user_cap: None,
+        commit_headroom: None,
     };
 
     let wired_at = |at: Instant, wire_count: u64| {
@@ -2384,6 +2412,7 @@ fn discrete_pressure_bank_shrinks_against_bank_budget_without_oscillation() {
         counted: seismic::Counted { at, lag: Duration::ZERO },
         cold: seismic::ColdPages { machine: 0, own: Some(0) },
         evicted_anon: 0,
+        swap_used: 0,
         own_reclaimed: None,
         wired: None,
         harm: None,
@@ -2392,6 +2421,7 @@ fn discrete_pressure_bank_shrinks_against_bank_budget_without_oscillation() {
         lag,
         user_reserve: 0,
         user_cap: None,
+        commit_headroom: None,
     };
     let grant_with_free = |free: u64| DeviceGrant::Own {
         capacity: VRAM,
@@ -2555,6 +2585,7 @@ fn parked_drafter_device_reserve_blocks_blind_bank_growth_without_shrinking_held
         counted: seismic::Counted { at, lag: Duration::ZERO },
         cold: seismic::ColdPages { machine: 0, own: Some(0) },
         evicted_anon: 0,
+        swap_used: 0,
         own_reclaimed: None,
         wired: None,
         harm: Some(seismic::Harm { machine: 0, own: 0 }),
@@ -2563,6 +2594,7 @@ fn parked_drafter_device_reserve_blocks_blind_bank_growth_without_shrinking_held
         lag,
         user_reserve: 0,
         user_cap: None,
+        commit_headroom: None,
     };
     let own_grant = |free: u64| DeviceGrant::Own {
         capacity: TOTAL,
@@ -2675,6 +2707,7 @@ fn linked_host_tier_derive_reserves_prefill_host_headroom_and_shrinks_on_heap_ex
         counted: seismic::Counted { at, lag: Duration::ZERO },
         cold: seismic::ColdPages { machine: 0, own: Some(0) },
         evicted_anon: 0,
+        swap_used: 0,
         own_reclaimed: None,
         wired: None,
         harm: Some(seismic::Harm { machine: 0, own: 0 }),
@@ -2683,6 +2716,7 @@ fn linked_host_tier_derive_reserves_prefill_host_headroom_and_shrinks_on_heap_ex
         lag,
         user_reserve: 0,
         user_cap: None,
+        commit_headroom: None,
     };
     let own_grant = DeviceGrant::Own {
         capacity: 4 * GIB,
@@ -2877,6 +2911,7 @@ fn shared_host_import_room_partitions_pinned_room_across_sharded_ranks() {
         counted: seismic::Counted { at: t0, lag: Duration::ZERO },
         cold: seismic::ColdPages { machine: 0, own: None },
         evicted_anon: 0,
+        swap_used: 0,
         own_reclaimed: None,
         wired: None,
         harm: Some(seismic::Harm { machine: 0, own: 0 }),
@@ -2885,6 +2920,7 @@ fn shared_host_import_room_partitions_pinned_room_across_sharded_ranks() {
         lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
         user_reserve: 0,
         user_cap: None,
+        commit_headroom: None,
     };
 
     let scope = Ledgers::new();
@@ -2958,6 +2994,7 @@ fn gated_growth_never_lets_experts_steal_table_cache() {
         counted: seismic::Counted { at: counted_at, lag: mac_lag },
         cold: seismic::ColdPages { machine: 0, own: None },
         evicted_anon: 0,
+        swap_used: 0,
         own_reclaimed: None,
         wired: Some(seismic::WiredFigures {
             limit: seismic::WiredLimit::Set(WIRED_LIMIT),
@@ -2970,6 +3007,7 @@ fn gated_growth_never_lets_experts_steal_table_cache() {
         lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
         user_reserve: 0,
         user_cap: None,
+        commit_headroom: None,
     };
 
     let scope = Ledgers::new();
@@ -3081,6 +3119,7 @@ fn wired_unified_hold_ceiling_absorbs_wired_jitter_for_small_tables_and_startup_
         counted: seismic::Counted { at, lag: Duration::ZERO },
         cold: seismic::ColdPages { machine: 0, own: None },
         evicted_anon: 0,
+        swap_used: 0,
         own_reclaimed: None,
         wired: Some(seismic::WiredFigures {
             limit: seismic::WiredLimit::Set(WIRED_LIMIT),
@@ -3093,6 +3132,7 @@ fn wired_unified_hold_ceiling_absorbs_wired_jitter_for_small_tables_and_startup_
         lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
         user_reserve: 0,
         user_cap: None,
+        commit_headroom: None,
     };
 
     let scope = Ledgers::new();
@@ -3277,6 +3317,7 @@ fn overflow_host_slots_exceeds_aperture_capped_plan_host_slots_up_to_host_ceilin
             counted: seismic::Counted { at: t0, lag: Duration::ZERO },
             cold: seismic::ColdPages { machine: 0, own: None },
             evicted_anon: 0,
+            swap_used: 0,
             own_reclaimed: None,
             wired: None,
             harm: Some(seismic::Harm { machine: 0, own: 0 }),
@@ -3285,6 +3326,7 @@ fn overflow_host_slots_exceeds_aperture_capped_plan_host_slots_up_to_host_ceilin
             lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
             user_reserve: 0,
             user_cap: None,
+            commit_headroom: None,
         };
         let scope = Ledgers::new();
         let ledger = scope.ledger(seismic::StoreIdentity::HostRam, Arc::new(LoadShape { stores: Vec::new() }));
@@ -3325,4 +3367,406 @@ fn overflow_host_slots_exceeds_aperture_capped_plan_host_slots_up_to_host_ceilin
         EXPERTS,
         "zero pinned host_slots must still admit full HostOverflow up to host_ceiling()"
     );
+}
+
+/// Issue #614 regression: when `Experts` shrinks and its freed granules sit
+/// transiently in `bank_spare` awaiting async pool block return, `Table` must
+/// NOT suffer a cascading shrink just because `held() = non_spare + bank_spare`
+/// temporarily exceeds `bank_hold_ceiling()` / `cap()`.
+#[test]
+fn issue_614_returning_bank_spare_does_not_cascade_shrink_table() {
+    use crate::memory::ledger::{CacheKind, CommittedKind, DeviceGrant, DeviceLedgers, Ledgers, LoadShape, PoolClass, Sample};
+    use std::num::NonZeroU64;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+    const TOTAL: u64 = 48 * GIB;
+    const WIRED_LIMIT: u64 = 38 * GIB;
+    const RECLAIM_BAND: u64 = 512 * MIB;
+    const SLOT_BYTES: u64 = 128 * MIB;
+    const TABLE_BLOCK: u64 = 4 * MIB;
+    const COMMITTED_BYTES: u64 = 7 * GIB;
+
+    let scope = Ledgers::new();
+    let shape = Arc::new(LoadShape { stores: Vec::new() });
+    let t0 = Instant::now();
+    let mk_host = |at: Instant, free: u64, wire_count: u64| seismic::HostSample {
+        at,
+        page_bytes: 16_384,
+        total: TOTAL,
+        supply: seismic::Supply {
+            free_beyond_target: free as i64,
+            clean_cache: 0,
+            cold_reclaimable: 0,
+        },
+        reclaim_band: RECLAIM_BAND,
+        counted: seismic::Counted { at, lag: Duration::ZERO },
+        cold: seismic::ColdPages { machine: 0, own: None },
+        evicted_anon: 0,
+        swap_used: 0,
+        own_reclaimed: Some(seismic::OwnReclaimed::NONE),
+        wired: Some(seismic::WiredFigures {
+            limit: seismic::WiredLimit::Set(WIRED_LIMIT),
+            wire_count,
+            at,
+        }),
+        harm: Some(seismic::Harm { machine: 0, own: 0 }),
+        pressure: Some(seismic::PressureLevel::Normal),
+        psi_stall_us: None,
+        lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
+        user_reserve: 0,
+        user_cap: None,
+        commit_headroom: None,
+    };
+
+    let s0 = Sample::scripted(scope.changes(), mk_host(t0, 26 * GIB, 2 * GIB));
+    let (ledgers, _) = DeviceLedgers::unified_in(&scope, shape).read_granted(
+        &s0,
+        DeviceGrant::Wired { working_set: WIRED_LIMIT, left: None },
+    );
+    let ledger = ledgers.device().clone();
+    let records_pool = ledger
+        .pool_block(PoolClass::PRIMARY_RECORDS, NonZeroU64::new(SLOT_BYTES).unwrap())
+        .blocks;
+
+    let committed = ledger
+        .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::Load, COMMITTED_BYTES))
+        .expect("committed fits");
+    ledger
+        .change(|_| committed.entry().take(&committed.entry().change(), COMMITTED_BYTES, seismic::memory::Wiring::Wired))
+        .expect("committed wired");
+
+    // Experts shrunk from 132 -> 100 slots: 100 slots live in Bank, 32 slots (4 GiB)
+    // sit transiently in `bank_spare` awaiting pool return, and Table holds 100 records (400 MiB).
+    let experts_floor = 8u64;
+    let experts_at = 100u64;
+    let experts_above = (experts_at - experts_floor) * SLOT_BYTES;
+    let returning_spare = 32 * SLOT_BYTES;
+    let table_floor = 3u64;
+    let table_at = 100u64;
+    let table_above = (table_at - table_floor) * TABLE_BLOCK;
+
+    let bank_claim = ledger
+        .change(|keeping| ledger.backing(&keeping.claims(), PoolClass::PRIMARY_RECORDS, experts_above))
+        .expect("bank fits");
+    ledger
+        .change(|_| {
+            records_pool.take(
+                &records_pool.change(),
+                experts_above + returning_spare,
+                seismic::memory::Wiring::Wired,
+            )
+        })
+        .expect("records pool allocated");
+    let bank_entry = bank_claim.into_backed_cache(CacheKind::Bank, crate::memory::ledger::Reclaim::Unbacked);
+    let table_entry = ledger.cached(CacheKind::Table, table_above).expect("table fits");
+
+    // Available budget matches live holdings (COMMITTED + experts_above + table_above + RECLAIM_BAND),
+    // so `held()` (which includes 4 GiB `bank_spare`) sits above `bank_hold_ceiling()`,
+    // while `held_non_yielding()` stays cleanly within `bank_hold_ceiling()`.
+    let live_held = COMMITTED_BYTES + experts_above + table_above;
+    let t1 = t0 + Duration::from_secs(1);
+    let free_after = 128 * MIB;
+    let s1 = Sample::scripted(
+        scope.changes(),
+        mk_host(t1, free_after, COMMITTED_BYTES + experts_above + returning_spare),
+    );
+    ledgers.read_granted(&s1, DeviceGrant::Wired { working_set: WIRED_LIMIT, left: None });
+
+    let est = ledger.estimate();
+    assert_eq!(est.bank_spare(), returning_spare);
+    assert!(
+        est.held() > est.bank_hold_ceiling(),
+        "precondition: raw held ({}) exceeds bank_hold_ceiling ({}) due to returning bank_spare",
+        est.held(),
+        est.bank_hold_ceiling()
+    );
+    assert!(
+        est.held_non_yielding() <= est.bank_hold_ceiling(),
+        "held_non_yielding ({}) must exclude returning bank_spare so Table is not crushed (ceiling={})",
+        est.held_non_yielding(),
+        est.bank_hold_ceiling()
+    );
+    let _ = live_held;
+
+    let targets = [
+        HoldingTarget {
+            holding: BankHolding::Experts,
+            tier: BankTier::Bank,
+            at: experts_at,
+            owed: 0,
+            prefill_reserve: 0,
+            device_headroom: None,
+            shape: BankShape::new(SLOT_BYTES, experts_floor, 256, 256),
+            charge: Box::new(|s| s * SLOT_BYTES),
+        },
+        HoldingTarget {
+            holding: BankHolding::Table { table: 0 },
+            tier: BankTier::Bank,
+            at: table_at,
+            owed: 0,
+            prefill_reserve: 0,
+            device_headroom: None,
+            shape: BankShape::new(TABLE_BLOCK, table_floor, 121, 121),
+            charge: Box::new(|s| s * TABLE_BLOCK),
+        },
+    ];
+    let derived = derive(&ledgers, &targets);
+    assert_eq!(derived[0].1, experts_at, "Experts stays at post-shrink target");
+    assert_eq!(
+        derived[1].1, table_at,
+        "Table must NOT cascade-shrink while Experts' returning blocks sit in bank_spare"
+    );
+
+    drop(table_entry);
+    drop(bank_entry);
+    drop(committed);
+}
+
+/// Issue #413 Bug #2 regression: exact telemetry reproduction of WDDM VidMm
+/// headroom exhaustion with non-releasing multi-pool `bank_spare` fragmentation
+/// (`inference.log` lines 19687-19739):
+/// 1. Sub-block WDDM dip (`req 2`, `live_left = 1022 MB < wddm_reserve = 1074 MB`,
+///    deficit = 52 MB < block): forbids growth (`177 -> 180` blocked) without
+///    thrash-shrinking.
+/// 2. Reserve breach (`req 3`, `live_left = 921 MB < wddm_reserve = 1074 MB`,
+///    deficit = 153 MB >= block) with 400 MiB non-releasing `bank_spare`:
+///    shrinks cleanly (`177 -> 173`) instead of attempting doomed growth!
+/// 3. Post-shrink steady state (`173` slots, `live_left = 1116 MB >= 1074 MB`,
+///    300 MiB residual `bank_spare`): holds rock-steady at `173` with zero
+///    grow/shrink oscillation!
+/// 4. Mid-interval live DXGI snapback (`device_local_headroom` drops below
+///    `wddm_reserve` before the next ledger reading): immediately triggers shrink.
+/// 5. Fenced async block release (`records_releasing = true`): returns `None`,
+///    preserving Issue #614 zero-cascade behavior.
+#[test]
+fn issue_413_bug2_wddm_vidmm_reserve_breach_with_bank_spare_shrinks_and_never_oscillates() {
+    use crate::memory::ledger::{CacheKind, CommittedKind, DeviceGrant, DeviceLedgers, Ledgers, LoadShape, PoolClass, Sample};
+    use crate::memory::supply::DiscreteCacheReservePolicy;
+    use std::num::NonZeroU64;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+    const TOTAL: u64 = 16 * GIB;
+    const WDDM_RESERVE: u64 = 1024 * MIB; // 1,073,741,824
+    const SLOT_BYTES: u64 = 46 * MIB; // matches Qwen4-35B-A3B iq3_xxs (~45.8 MiB/slot)
+    const BLOCK_BYTES: u64 = 128 * MIB;
+    const FLOOR: u64 = 0;
+    const CEILING: u64 = 256;
+
+    let scope = Ledgers::new();
+    let shape = Arc::new(LoadShape { stores: Vec::new() });
+    let t0 = Instant::now();
+    let mk_host = |at: Instant| seismic::HostSample {
+        at,
+        page_bytes: 4096,
+        total: 64 * GIB,
+        supply: seismic::Supply { free_beyond_target: (32 * GIB) as i64, clean_cache: 0, cold_reclaimable: 0 },
+        reclaim_band: 0,
+        counted: seismic::Counted { at, lag: Duration::ZERO },
+        cold: seismic::ColdPages::default(),
+        evicted_anon: 0,
+        swap_used: 0,
+        own_reclaimed: None,
+        wired: None,
+        harm: None,
+        pressure: None,
+        psi_stall_us: None,
+        lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
+        user_reserve: 0,
+        user_cap: None,
+        commit_headroom: None,
+    };
+
+    let s0 = Sample::scripted(scope.changes(), mk_host(t0));
+    let (ledgers, _) = DeviceLedgers::discrete_in(&scope, shape).read_granted(
+        &s0,
+        DeviceGrant::Own {
+            capacity: TOTAL,
+            free: 14 * GIB,
+            cache_reserve: WDDM_RESERVE,
+            reserve_policy: DiscreteCacheReservePolicy::WddmLocal,
+        },
+    );
+    let ledger = ledgers.device().clone();
+    let records_pool = ledger
+        .pool_block(PoolClass::PRIMARY_RECORDS, NonZeroU64::new(BLOCK_BYTES).unwrap())
+        .blocks;
+
+    // req 3 layout: committed = 4.39 GB, bank = 177 slots (~8.14 GB),
+    // persistent multi-pool bank_spare = 400 MiB -> total allocated = ~12.93 GB.
+    let committed_bytes = 4_394_503_856u64;
+    let committed = ledger
+        .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::Load, committed_bytes))
+        .expect("committed fits");
+    ledger
+        .change(|_| committed.entry().take(&committed.entry().change(), committed_bytes, seismic::memory::Wiring::Pageable))
+        .expect("committed allocated");
+
+    let at_177 = 177u64;
+    let bank_bytes = at_177 * SLOT_BYTES;
+    let bank_spare = 400 * MIB;
+    let bank_claim = ledger
+        .change(|keeping| ledger.backing(&keeping.claims(), PoolClass::PRIMARY_RECORDS, bank_bytes))
+        .expect("bank fits");
+    ledger
+        .change(|_| records_pool.take(&records_pool.change(), bank_bytes + bank_spare, seismic::memory::Wiring::Pageable))
+        .expect("records pool allocated");
+    let mut bank_entry = bank_claim.into_backed_cache(CacheKind::Bank, crate::memory::ledger::Reclaim::Unbacked);
+
+    let read_live_left = |at: Instant, live_left: u64| {
+        let s = Sample::scripted(scope.changes(), mk_host(at));
+        ledgers.read_granted(
+            &s,
+            DeviceGrant::Own {
+                capacity: TOTAL,
+                free: live_left,
+                cache_reserve: WDDM_RESERVE,
+                reserve_policy: DiscreteCacheReservePolicy::WddmLocal,
+            },
+        );
+    };
+
+    // Case 1 (req 2, line 19690): sub-block dip `live_left = 1,022,144,512`
+    // (51.6 MB < 128 MiB block). Must hold at 177 (NO shrink thrash AND NO
+    // doomed 177 -> 180 growth!).
+    let req2_left = 1_022_144_512u64;
+    read_live_left(t0 + Duration::from_secs(1), req2_left);
+    let est_req2 = ledger.estimate();
+    assert_eq!(est_req2.bank_spare(), bank_spare);
+    assert_eq!(est_req2.bank_reserve_excess(), WDDM_RESERVE - req2_left);
+    let room_req2 = bank_physical_headroom(&est_req2, false, None).expect("excess > 0");
+    assert_eq!(room_req2.available, 0);
+    assert_eq!(room_req2.excess, WDDM_RESERVE - req2_left);
+    let targets_req2 = [HoldingTarget {
+        holding: BankHolding::Experts,
+        tier: BankTier::Bank,
+        at: at_177,
+        owed: 0,
+        prefill_reserve: 0,
+        device_headroom: Some(room_req2),
+        shape: BankShape::new(BLOCK_BYTES, FLOOR, CEILING, CEILING),
+        charge: Box::new(|s| s * SLOT_BYTES),
+    }];
+    let derived_req2 = derive(&ledgers, &targets_req2);
+    assert_eq!(
+        derived_req2[0].1, at_177,
+        "sub-block WDDM dip (52 MB < 128 MiB block) must hold steady at 177 without shrinking or attempting doomed 177 -> 180 growth"
+    );
+
+    // Case 2 (req 3, line 19702): `live_left = 920,956,928` (152.8 MB >= 128 MiB
+    // block) with 400 MiB `bank_spare`. Old code saw `external_over == 0` and
+    // tried to GROW `177 -> 180`; fixed code MUST SHRINK cleanly so
+    // `live_left >= wddm_reserve`!
+    let req3_left = 920_956_928u64;
+    let req3_deficit = WDDM_RESERVE - req3_left; // 152,784,896
+    read_live_left(t0 + Duration::from_secs(2), req3_left);
+    let est_req3 = ledger.estimate();
+    assert_eq!(est_req3.bank_reserve_excess(), req3_deficit);
+    let room_req3 = bank_physical_headroom(&est_req3, false, None).expect("excess > 0");
+    assert_eq!(room_req3.available, 0);
+    assert_eq!(room_req3.excess, req3_deficit);
+    let targets_req3 = [HoldingTarget {
+        holding: BankHolding::Experts,
+        tier: BankTier::Bank,
+        at: at_177,
+        owed: 0,
+        prefill_reserve: 0,
+        device_headroom: Some(room_req3),
+        shape: BankShape::new(BLOCK_BYTES, FLOOR, CEILING, CEILING),
+        charge: Box::new(|s| s * SLOT_BYTES),
+    }];
+    let derived_req3 = derive(&ledgers, &targets_req3);
+    let target_after_req3 = derived_req3[0].1;
+    assert!(
+        target_after_req3 < at_177,
+        "req 3 WDDM breach (153 MB >= 128 MiB block) MUST shrink bank below 177, got {target_after_req3}"
+    );
+    let freed_by_shrink = (at_177 - target_after_req3) * SLOT_BYTES;
+    assert!(
+        freed_by_shrink >= req3_deficit,
+        "shrink ({at_177} -> {target_after_req3}, freeing {freed_by_shrink} B) must cover full WDDM deficit ({req3_deficit} B)"
+    );
+
+    // Case 3 (post-shrink non-oscillation): apply the shrink `177 -> target_after_req3`,
+    // leaving `live_left = req3_left + freed_by_shrink >= wddm_reserve` (+32 MiB
+    // margin) AND residual 300 MiB `bank_spare`. Next derive MUST hold steady
+    // at `target_after_req3` (NO ping-pong regrowth into `bank_spare`!).
+    let shrunk_bytes = target_after_req3 * SLOT_BYTES;
+    let residual_spare = 300 * MIB;
+    let pool_drop = (bank_bytes + bank_spare) - (shrunk_bytes + residual_spare);
+    bank_entry.shrink_to(shrunk_bytes);
+    ledger.change(|_| records_pool.freed(&records_pool.change(), pool_drop, seismic::memory::Wiring::Pageable));
+    // Advance past peak_rise decay so calm steady-state headroom reflects
+    // exact `post_shrink_left - WDDM_RESERVE = 42 MiB` (excluding `bank_spare`).
+    let post_shrink_left = WDDM_RESERVE + 42 * MIB;
+    read_live_left(t0 + Duration::from_secs(3), post_shrink_left);
+    read_live_left(t0 + Duration::from_secs(120), post_shrink_left);
+    let est_post = ledger.estimate();
+    assert_eq!(est_post.bank_reserve_excess(), 0);
+    assert_eq!(est_post.bank_spare(), residual_spare);
+    assert_eq!(est_post.peak_guarantee(), 0);
+    let room_post = bank_physical_headroom(&est_post, false, None).expect("bank_spare > 0 bounds growth");
+    assert_eq!(room_post.excess, 0);
+    assert_eq!(
+        room_post.available,
+        42 * MIB,
+        "available physical growth room must exclude non-releasing bank_spare (300 MiB)"
+    );
+    let targets_post = [HoldingTarget {
+        holding: BankHolding::Experts,
+        tier: BankTier::Bank,
+        at: target_after_req3,
+        owed: 0,
+        prefill_reserve: 0,
+        device_headroom: Some(room_post),
+        shape: BankShape::new(BLOCK_BYTES, FLOOR, CEILING, CEILING),
+        charge: Box::new(|s| s * SLOT_BYTES),
+    }];
+    let derived_post = derive(&ledgers, &targets_post);
+    assert_eq!(
+        derived_post[0].1, target_after_req3,
+        "post-shrink bank with 42 MiB true headroom and 300 MiB residual bank_spare must hold steady (zero oscillation)"
+    );
+
+    // Case 4 (live WDDM DXGI snapback between readings): ledger reading still
+    // shows `post_shrink_left >= wddm_reserve`, yet live DXGI reports
+    // `live_left = 800 MiB < 1024 MiB` (`excess = 224 MiB >= block`). Must shrink!
+    let live_snap = seismic::DeviceLocalHeadroom {
+        budget: 14 * GIB,
+        left: 800 * MIB,
+    };
+    let room_snap = bank_physical_headroom(&est_post, false, Some(live_snap)).expect("live DXGI excess");
+    assert_eq!(room_snap.available, 0);
+    assert_eq!(room_snap.excess, WDDM_RESERVE - 800 * MIB);
+    let targets_snap = [HoldingTarget {
+        holding: BankHolding::Experts,
+        tier: BankTier::Bank,
+        at: target_after_req3,
+        owed: 0,
+        prefill_reserve: 0,
+        device_headroom: Some(room_snap),
+        shape: BankShape::new(BLOCK_BYTES, FLOOR, CEILING, CEILING),
+        charge: Box::new(|s| s * SLOT_BYTES),
+    }];
+    let derived_snap = derive(&ledgers, &targets_snap);
+    assert!(
+        derived_snap[0].1 < target_after_req3,
+        "live DXGI snapback below wddm_reserve must shrink immediately even before next ledger read"
+    );
+
+    // Case 5 (Issue #614 safety): while `records_releasing == true`,
+    // `bank_physical_headroom` returns `None` so returning blocks never
+    // trigger a cascading shrink.
+    assert!(
+        bank_physical_headroom(&est_req3, true, Some(live_snap)).is_none(),
+        "records_releasing == true must suppress physical excess shrink (Issue #614)"
+    );
+
+    drop(bank_entry);
+    drop(committed);
 }

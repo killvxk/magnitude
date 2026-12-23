@@ -43,7 +43,6 @@ describe("authored configuration boundary", () => {
     }).pipe(Effect.provide(dependencies())))
 
     expect(loaded.contextLimits).toEqual({ softCapRatio: 0.8, softCapMaxTokens: null })
-    expect(loaded.providers).toEqual(Option.none())
     expect(loaded.appearance).toEqual(Option.some("dark"))
   })
 
@@ -61,6 +60,23 @@ describe("authored configuration boundary", () => {
     const persisted = await Bun.file(paths.configFile).json()
     expect(persisted.futureDomain).toEqual({ value: 42 })
     expect(persisted.contextLimits).toEqual({ softCapRatio: 0.8, softCapMaxTokens: null })
+  })
+
+  it("keeps concurrent updates from separately created config storages", async () => {
+    const paths = makeGlobalStoragePaths(root)
+
+    await Effect.runPromise(Effect.gen(function* () {
+      const settings = yield* makeConfigStorage()
+      const models = yield* makeConfigStorage()
+      yield* Effect.all([
+        settings.update((current) => ({ ...current, onboarding: Option.some("Completed" as const) })),
+        models.update((current) => ({ ...current, appearance: Option.some("dark" as const) })),
+      ], { concurrency: "unbounded" })
+    }).pipe(Effect.provide(dependencies())))
+
+    const persisted = await Bun.file(paths.configFile).json()
+    expect(persisted.onboarding).toBe("Completed")
+    expect(persisted.appearance).toBe("dark")
   })
 
   it("decodes a valid semver pinnedVersion and recovers from malformed values", async () => {

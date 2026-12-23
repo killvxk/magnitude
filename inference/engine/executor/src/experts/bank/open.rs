@@ -467,6 +467,10 @@ impl ExpertBank {
                 if let Some(rates) = plan.prefill_stage {
                     tracing::info!(
                         slots = plan.slots,
+                        ceiling = plan.ceiling,
+                        whole = plan.whole(),
+                        resident = plan.resident,
+                        may_hold_homes = plan.may_hold_homes(),
                         host_slots = plan.host_slots,
                         h2d_gb_s = format_args!("{:.2}", 1e-9 / rates.h2d.seconds_per_byte().max(1e-18)),
                         sm_pull_gb_s = format_args!("{:.2}", 1e-9 / rates.sm_pull.seconds_per_byte().max(1e-18)),
@@ -739,7 +743,7 @@ fn watch(
                 // (`take_victim` / `release`), so GPU resolves read the live
                 // host-shared table directly on VRAM misses (zero PCIe traffic
                 // on VRAM hits, zero stale-mirror corruption).
-                LandingMap::Tier(words(tier, -1)?)
+                LandingMap::tier(words(tier, -1)?, steps.clone())
             }
             Placer::Bank => LandingMap::Bank { map: Arc::new(map), steps: steps.clone() },
         };
