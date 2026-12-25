@@ -1,5 +1,57 @@
 # @magnitudedev/cli
 
+## 0.3.52
+
+### Patch Changes
+
+- [`68d9490`](https://github.com/magnitudedev/magnitude/commit/68d94909c392a203aaa59143a6975faf61985d66) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Support quantized Elastic `DFlash2` drafters, zero-VRAM progressive coarse draft readout, accelerated Elastic Trellis kernels across CUDA/Metal/Vulkan/CPU, Elastic quant UI/recommendation labels, and automatic local discovery of sibling-directory shared shards (`ngram/`) and parent-root vision projectors (`mmproj`).
+
+- [`981173d`](https://github.com/magnitudedev/magnitude/commit/981173dcd2a89fc7d6c4723b0640b2632fb02bd1) Thanks [@anerli](https://github.com/anerli)! - Add native Magnitude Elastic (`EQ1`–`EQ6`, `EQ8`) quantization and fused `RHT256` input-basis rotation across CUDA, Metal, Vulkan, and CPU.
+
+- [`68d9490`](https://github.com/magnitudedev/magnitude/commit/68d94909c392a203aaa59143a6975faf61985d66) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Unify Linux Automatic host-tier 8 GiB OS memory reserve, swap-enabled `oom_floor`, and PSI memory-pressure retreat without double-counting `--ram-reserve` ([#822](https://github.com/magnitudedev/magnitude/issues/822)).
+
+- [`68d9490`](https://github.com/magnitudedev/magnitude/commit/68d94909c392a203aaa59143a6975faf61985d66) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Flush Metal command buffers after `Fill(L)`, harden `Placer::Bank` compact leases, and fix `served_windows` diagnostics on Apple Silicon ([#807](https://github.com/magnitudedev/magnitude/issues/807), [#847](https://github.com/magnitudedev/magnitude/issues/847)).
+
+- [`68d9490`](https://github.com/magnitudedev/magnitude/commit/68d94909c392a203aaa59143a6975faf61985d66) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Prevent PLD switch-cost poisoning and draft-cost inflation, isolate CPU tuning/serving from background assessments, and fix CPU `GatedDeltaNet` native-graph planning for Qwen3.5/3.6 MoE models.
+
+- [`68d9490`](https://github.com/magnitudedev/magnitude/commit/68d94909c392a203aaa59143a6975faf61985d66) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Add Vulkan `denorm_preserve_32` and `wide_accumulators` driver probes, eliminate Adreno dynamic `vec4`/`ldexp` hazards, add Intel ANV watchdog/k2 staging, and shrink AMD RADV/ANV/Adreno routed projection SPIR-V modules by 50x to eliminate multi-minute cold shader compile stalls ([#757](https://github.com/magnitudedev/magnitude/issues/757), [#749](https://github.com/magnitudedev/magnitude/issues/749), [#717](https://github.com/magnitudedev/magnitude/issues/717), [#688](https://github.com/magnitudedev/magnitude/issues/688), [#693](https://github.com/magnitudedev/magnitude/issues/693), [#724](https://github.com/magnitudedev/magnitude/issues/724), [#356](https://github.com/magnitudedev/magnitude/issues/356)).
+
+- [`68d9490`](https://github.com/magnitudedev/magnitude/commit/68d94909c392a203aaa59143a6975faf61985d66) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix Windows 11 `?:\pagefile.sys` memory parsing, partition WDDM multi-rank shared host aperture across GPUs, and preserve custom GPU selection in Settings ([#568](https://github.com/magnitudedev/magnitude/issues/568), [#714](https://github.com/magnitudedev/magnitude/issues/714), [#854](https://github.com/magnitudedev/magnitude/issues/854)).
+
+## 0.3.51
+
+### Patch Changes
+
+- [#829](https://github.com/magnitudedev/magnitude/pull/829) [`96a5250`](https://github.com/magnitudedev/magnitude/commit/96a52509b98c3a6e2581ef6dc8a3d062c9b06d4c) Thanks [@devesh1011](https://github.com/devesh1011)! - Restore a custom Codex `model_provider` on disconnect instead of switching it to `openai` ([#827](https://github.com/magnitudedev/magnitude/issues/827))
+
+- [#744](https://github.com/magnitudedev/magnitude/pull/744) [`ca52e19`](https://github.com/magnitudedev/magnitude/commit/ca52e1946b6f4f599a1c63fd58f62185fcb45c63) Thanks [@Creeper5261](https://github.com/Creeper5261)! - Fix tool calls failing when tool or parameter names collide with each other or with internal grammar rules.
+
+- [#712](https://github.com/magnitudedev/magnitude/pull/712) [`62a3095`](https://github.com/magnitudedev/magnitude/commit/62a3095b8a418158ca28b67deaad9356cf843c2d) Thanks [@AdzerKI](https://github.com/AdzerKI)! - Serve network access over HTTPS: `network.tls` in config.json names PEM certificate and key files, and the address set in `network.bind` serves HTTPS with them while loopback stays plain HTTP for this computer.
+
+- [#806](https://github.com/magnitudedev/magnitude/pull/806) [`0b5ff30`](https://github.com/magnitudedev/magnitude/commit/0b5ff30ffbb0a1977ae4a4c184beb7846220d0c8) Thanks [@dante01yoon](https://github.com/dante01yoon)! - Wait up to 5 minutes for another pacman transaction to finish before installing or updating the Arch Linux package, instead of failing at once ([#776](https://github.com/magnitudedev/magnitude/issues/776)).
+
+- [#831](https://github.com/magnitudedev/magnitude/pull/831) [`cb26861`](https://github.com/magnitudedev/magnitude/commit/cb268618aed2df8b520d28a095b30e753616b85c) Thanks [@prajyotdev530](https://github.com/prajyotdev530)! - Fix the Linux desktop app never reopening after an update when another process takes over its process id ([#779](https://github.com/magnitudedev/magnitude/issues/779))
+
+- [#830](https://github.com/magnitudedev/magnitude/pull/830) [`ddc9f8e`](https://github.com/magnitudedev/magnitude/commit/ddc9f8e9c4ef3d58ad53b17e79d8c111b46190c8) Thanks [@prajyotdev530](https://github.com/prajyotdev530)! - Make the Linux installer retry a failed package list refresh and name it as the cause when dependencies cannot be installed ([#785](https://github.com/magnitudedev/magnitude/issues/785))
+
+- [`11d7f85`](https://github.com/magnitudedev/magnitude/commit/11d7f856131f2127059361ef00d20b9be91783bf) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Prevent premature mid-request MTP drafter yields by requiring confirmed multi-probe plain dominance instead of a single warm verify probe, preventing single-trial post-staleness acceptance collapse, and resetting yield backoff after sustained winning drafting ([#793](https://github.com/magnitudedev/magnitude/issues/793))
+
+- [#826](https://github.com/magnitudedev/magnitude/pull/826) [`9c26a9a`](https://github.com/magnitudedev/magnitude/commit/9c26a9a886ffd4551a51ab07523361be650ad859) Thanks [@prajyotdev530](https://github.com/prajyotdev530)! - Fix the remote web app crashing, and its file editor failing to save, when opened over plain HTTP on a LAN or Tailscale address ([#821](https://github.com/magnitudedev/magnitude/issues/821))
+
+- [`94aa766`](https://github.com/magnitudedev/magnitude/commit/94aa766b5fd38fd8f5bfb70b467f71aa55a27c22) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Front-load oversized target weights (such as large vocabulary output heads) ahead of sequential weight import so transient device upload buffers no longer stack on top of resident weights, letting models like Glimmer 1.5 30B IQ3_XXS fit at 32K–96K on 12 GB GPUs ([#828](https://github.com/magnitudedev/magnitude/issues/828))
+
+- [`8aa90d0`](https://github.com/magnitudedev/magnitude/commit/8aa90d09690cda5e8622f55d4864100b6473f899) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Shrink AMD Vulkan Wave64 MoE shaders by pruning dead branches/GEMV paths and unifying routed expand, eliminate M=5..16 AMD LLPC ABI-spill/LDS/dynamic-vector/MergeReturn hazards causing nonfinite errors on RDNA1, and add slow/stalled Vulkan shader compile watchdog logging ([#832](https://github.com/magnitudedev/magnitude/issues/832), [#716](https://github.com/magnitudedev/magnitude/issues/716))
+
+- [#753](https://github.com/magnitudedev/magnitude/pull/753) [`bccec66`](https://github.com/magnitudedev/magnitude/commit/bccec6667893ea95c2ffaa638ce570df3918b03f) Thanks [@NenadSteric](https://github.com/NenadSteric)! - Fix GLM-5.3-Flash failing to load on 3, 5, 6 or 7 CUDA GPUs by giving every GPU whole groups of four recurrent value heads.
+
+- [#792](https://github.com/magnitudedev/magnitude/pull/792) [`8549a40`](https://github.com/magnitudedev/magnitude/commit/8549a40c3e5a3c3dc1845b6d2da4c24ab3232a73) Thanks [@AdzerKI](https://github.com/AdzerKI)! - Load Gemma 4 26B-A4B GGUFs with NVFP4 experts, whose gate and up are stored as two stacks and whose per-expert output scale is folded into the down stack's scale
+
+- [#760](https://github.com/magnitudedev/magnitude/pull/760) [`4ea66f4`](https://github.com/magnitudedev/magnitude/commit/4ea66f4e4e19aa1b030406b4f39b6fc48ab8ff3c) Thanks [@AdzerKI](https://github.com/AdzerKI)! - Enforce `format` (`date`, `time`, `date-time`, `uuid`) and `pattern` of string arguments in Gemma 4 tool calls, as JSON tool formats already do.
+
+- [#740](https://github.com/magnitudedev/magnitude/pull/740) [`e8b2d87`](https://github.com/magnitudedev/magnitude/commit/e8b2d876c5f70ce9ecf95ea8e801342f838f75b8) Thanks [@tuncaycelikkanat](https://github.com/tuncaycelikkanat)! - Report malformed Hugging Face model links as invalid model references in the CLI.
+
+- [#833](https://github.com/magnitudedev/magnitude/pull/833) [`40785d0`](https://github.com/magnitudedev/magnitude/commit/40785d0a9be7242e4438247155556d78fb9202a4) Thanks [@devesh1011](https://github.com/devesh1011)! - Update the locked JavaScript dependencies that have published security advisories, including Electron 43.8.1.
+
 ## 0.3.50
 
 ### Patch Changes

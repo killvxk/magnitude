@@ -19,7 +19,7 @@ const SUPPORTED_VERSIONS: std::ops::RangeInclusive<u32> = 2..=3;
 /// The version of the rules that derive an inspection's facts and labels from a header. Every
 /// cache of something they derive carries it in its key, so changing it re-derives all of them;
 /// bump it with any change to what an inspection reports.
-pub const RULES: &str = "gguf-rules-v4";
+pub const RULES: &str = "gguf-rules-v5";
 
 /// Body-matrix byte counts (`blk.<n>.*` with rank > 1) and declared `general.file_type`
 /// from one GGUF header, so single-file and multi-shard models evaluate quantization through
@@ -92,6 +92,17 @@ pub struct GgufInspection {
     pub tags: Vec<String>,
     #[serde(default)]
     pub body_weights: BodyWeights,
+    /// Decoder embedding width (`<arch>.embedding_length`) for target models, used to validate
+    /// projector compatibility (`clip.vision.projection_dim`).
+    #[serde(default)]
+    pub embedding_length: Option<u64>,
+    /// Vision projector type (`clip.projector_type` or `clip.vision.projector_type`) for
+    /// `clip` projector files.
+    #[serde(default)]
+    pub projector_type: Option<String>,
+    /// Vision projector output dimension (`clip.vision.projection_dim`) for `clip` projector files.
+    #[serde(default)]
+    pub projection_dim: Option<u64>,
 }
 
 /// What a GGUF file is, read from its header rather than its name. Which architectures are
@@ -781,6 +792,13 @@ pub(crate) fn interpret(
         license => license,
     }
     .filter(|license| !license.trim().is_empty());
+    let embedding_length = architecture
+        .as_deref()
+        .filter(|arch| *arch != PROJECTOR_ARCHITECTURE)
+        .and_then(|arch| u64_value(directory, &format!("{arch}.embedding_length")));
+    let projector_type = string_value(directory, "clip.projector_type")
+        .or_else(|| string_value(directory, "clip.vision.projector_type"));
+    let projection_dim = u64_value(directory, "clip.vision.projection_dim");
     Ok(GgufInspection {
         license,
         architecture,
@@ -805,6 +823,9 @@ pub(crate) fn interpret(
         tensors,
         tags: header_tags(directory).map_err(GgufError::Header)?,
         body_weights,
+        embedding_length,
+        projector_type,
+        projection_dim,
     })
 }
 
@@ -861,9 +882,10 @@ enum FileTypeKind {
 /// What a file's weights are stored as: its declared `general.file_type`, unless its body
 /// matrices contradict it, as a file declaring a type none of its tensors is stored in does (a
 /// writer's slip: an MXFP4 file declaring `Q2_0`) or a dynamic quantization declaring one type
-/// across every file; then the type most of its body weight bytes are stored in. A guessed type
-/// declares nothing, and a shard without body matrices has none to weigh, so those stand as
-/// declared.
+/// across every file; or, when no recognized `general.file_type` is declared and every tensor type
+/// is known (e.g. Elastic `EQ1`–`EQ8` files that omit or customize `general.file_type`), the type
+/// most of its body weight bytes are stored in. A guessed type declares nothing, and a shard
+/// without body matrices has none to weigh, so those stand as declared.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Quantization {
     Declared(FileType),
@@ -876,9 +898,25 @@ impl Quantization {
         unknown_types: &[u32],
         bytes_by_type: &std::collections::BTreeMap<u32, u64>,
     ) -> Option<Self> {
-        let Some(file_type) = declared.filter(|file_type| !file_type.guessed) else {
-            return declared.map(Self::Declared);
+        let dominant = || {
+            bytes_by_type
+                .iter()
+                .filter_map(|(&type_id, &bytes)| {
+                    Encoding::from_id(type_id).map(|encoding| (encoding, bytes))
+                })
+                .max_by_key(|(_, bytes)| *bytes)
+                .map(|(encoding, _)| Self::Weights(encoding))
         };
+        let Some(file_type) = declared else {
+            return if unknown_types.is_empty() {
+                dominant()
+            } else {
+                None
+            };
+        };
+        if file_type.guessed {
+            return Some(Self::Declared(file_type));
+        }
         let declared_type = file_type.kind.weight_type();
         if unknown_types.contains(&declared_type) {
             return Some(Self::Declared(file_type));
@@ -895,17 +933,7 @@ impl Quantization {
         if declared_bytes.saturating_mul(3) >= total {
             return Some(Self::Declared(file_type));
         }
-        Some(
-            bytes_by_type
-                .iter()
-                .filter_map(|(&type_id, &bytes)| {
-                    Encoding::from_id(type_id).map(|encoding| (encoding, bytes))
-                })
-                .max_by_key(|(_, bytes)| *bytes)
-                .map_or(Self::Declared(file_type), |(encoding, _)| {
-                    Self::Weights(encoding)
-                }),
-        )
+        Some(dominant().unwrap_or(Self::Declared(file_type)))
     }
 
     fn name(self) -> String {
@@ -922,10 +950,13 @@ impl Quantization {
                 Encoding::F64 | Encoding::I64 => "64-bit",
                 Encoding::F32 | Encoding::I32 => "32-bit",
                 Encoding::F16 | Encoding::BF16 | Encoding::I16 => "16-bit",
-                Encoding::Q8_0 | Encoding::Q8_1 | Encoding::Q8K | Encoding::I8 | Encoding::F8E4M3 => {
-                    "8-bit"
-                }
-                Encoding::Q6K => "6-bit",
+                Encoding::Q8_0
+                | Encoding::Q8_1
+                | Encoding::Q8K
+                | Encoding::I8
+                | Encoding::F8E4M3
+                | Encoding::Elastic8 => "8-bit",
+                Encoding::Q6K | Encoding::Elastic6 => "6-bit",
                 Encoding::Q5_0 | Encoding::Q5_1 | Encoding::Q5K => "5-bit",
                 Encoding::Q4_0
                 | Encoding::Q4_1
@@ -933,15 +964,21 @@ impl Quantization {
                 | Encoding::Iq4Nl
                 | Encoding::Iq4Xs
                 | Encoding::Mxfp4
-                | Encoding::Nvfp4 => "4-bit",
-                Encoding::Q3K | Encoding::Iq3Xxs | Encoding::Iq3S => "3-bit",
+                | Encoding::Nvfp4
+                | Encoding::Elastic4 => "4-bit",
+                Encoding::Q3K | Encoding::Iq3Xxs | Encoding::Iq3S | Encoding::Elastic3 => "3-bit",
                 Encoding::Q2K
                 | Encoding::Iq2Xxs
                 | Encoding::Iq2Xs
                 | Encoding::Iq2S
                 | Encoding::Tq2_0
-                | Encoding::Q2_0 => "2-bit",
-                Encoding::Iq1S | Encoding::Iq1M | Encoding::Tq1_0 | Encoding::Q1_0 => "1-bit",
+                | Encoding::Q2_0
+                | Encoding::Elastic2 => "2-bit",
+                Encoding::Iq1S
+                | Encoding::Iq1M
+                | Encoding::Tq1_0
+                | Encoding::Q1_0
+                | Encoding::Elastic1 => "1-bit",
             },
         }
     }
@@ -1204,6 +1241,12 @@ pub fn quantization_label(quantization: &str) -> Option<&'static str> {
         "Q5_K" => "Q5_K",
         "TQ1_0" => "TQ1_0",
         "TQ2_0" => "TQ2_0",
+        "EQ1" => "EQ1",
+        "EQ2" => "EQ2",
+        "EQ3" => "EQ3",
+        "EQ4" => "EQ4",
+        "EQ6" => "EQ6",
+        "EQ8" => "EQ8",
         "IQ2_XXS" => "IQ2_XXS",
         "IQ2_XS" => "IQ2_XS",
         "IQ2_S" => "IQ2_S",
@@ -1844,5 +1887,132 @@ mod tests {
             bases[0].repo_url.as_deref(),
             Some("https://huggingface.co/meta-llama/Llama-3.1-8B")
         );
+    }
+
+    #[test]
+    fn elastic_ggufs_infer_quantization_with_missing_custom_or_mismatched_file_type() {
+        let cases = [
+            (Encoding::Elastic1, "EQ1", "1-bit"),
+            (Encoding::Elastic2, "EQ2", "2-bit"),
+            (Encoding::Elastic3, "EQ3", "3-bit"),
+            (Encoding::Elastic4, "EQ4", "4-bit"),
+            (Encoding::Elastic6, "EQ6", "6-bit"),
+            (Encoding::Elastic8, "EQ8", "8-bit"),
+        ];
+        for (encoding, expected_name, expected_bits) in cases {
+            let block_bytes = encoding.block_bytes();
+            let body_bytes = 64 * block_bytes;
+            let tensors = [
+                ("blk.0.attn_norm.weight", &[256_u64][..], 0_u32, 1024_u64),
+                ("token_embd.weight", &[256, 4096], 8, 256 * 4096 / 32 * 34),
+                ("blk.0.ffn_gate.weight", &[256, 64], encoding as u32, body_bytes),
+                ("blk.0.ffn_down.weight", &[256, 64], encoding as u32, body_bytes),
+            ];
+
+            // 1. Omitted general.file_type
+            let without_ft = header_with_tensors(
+                |entries| {
+                    push_string_entry(entries, "general.architecture", "qwen35");
+                    1
+                },
+                &tensors,
+            );
+            let inspected = inspect_bytes(&without_ft).unwrap();
+            assert_eq!(inspected.file_type, None, "{expected_name} absent file_type");
+            assert_eq!(
+                inspected.quantization.as_deref(),
+                Some(expected_name),
+                "{expected_name} absent file_type"
+            );
+            assert_eq!(
+                inspected.quantization_name.as_deref(),
+                Some(expected_bits),
+                "{expected_name} absent file_type"
+            );
+            assert_eq!(quantization_label(expected_name), Some(expected_name));
+
+            // 2. Custom / unrecognized general.file_type (e.g. private type id)
+            let custom_ft = header_with_tensors(
+                |entries| {
+                    push_string_entry(entries, "general.architecture", "qwen35");
+                    push_u32_entry(entries, "general.file_type", encoding as u32);
+                    2
+                },
+                &tensors,
+            );
+            let inspected = inspect_bytes(&custom_ft).unwrap();
+            assert_eq!(inspected.file_type, None, "{expected_name} custom file_type");
+            assert_eq!(
+                inspected.quantization.as_deref(),
+                Some(expected_name),
+                "{expected_name} custom file_type"
+            );
+            assert_eq!(
+                inspected.quantization_name.as_deref(),
+                Some(expected_bits),
+                "{expected_name} custom file_type"
+            );
+
+            // 3. Mismatched known general.file_type (e.g. Q8_0 = 7) yields to dominant Elastic body
+            assert_eq!(
+                quantization_of(
+                    7,
+                    false,
+                    &[
+                        ("token_embd.weight", &[256, 4096], 8, 256 * 4096 / 32 * 34),
+                        ("blk.0.ffn_gate.weight", &[256, 64], encoding as u32, body_bytes),
+                    ],
+                ),
+                (Some(expected_name.to_owned()), Some(expected_bits.to_owned())),
+                "{expected_name} mismatched declared file_type"
+            );
+        }
+
+        // Multi-shard Elastic GGUF with no general.file_type: shard 1 holds only token_embd,
+        // shard 2 holds Elastic4 decoder body matrices.
+        let shard1 = inspect_bytes(&header_with_tensors(
+            |entries| {
+                push_string_entry(entries, "general.architecture", "qwen35");
+                push_u32_entry(entries, "split.count", 2);
+                2
+            },
+            &[("token_embd.weight", &[256, 4096], 8, 256 * 4096 / 32 * 34)],
+        ))
+        .unwrap();
+        let shard2 = inspect_bytes(&header_with_tensors(
+            |entries| {
+                push_string_entry(entries, "general.architecture", "qwen35");
+                push_u32_entry(entries, "split.count", 2);
+                2
+            },
+            &[(
+                "blk.0.ffn_gate.weight",
+                &[256, 64],
+                Encoding::Elastic4 as u32,
+                64 * Encoding::Elastic4.block_bytes(),
+            )],
+        ))
+        .unwrap();
+        assert_eq!(
+            quantization_for_shards([&shard1, &shard2]),
+            (Some("EQ4".to_owned()), Some("4-bit".to_owned()))
+        );
+
+        // An unrecognized file_type paired with unknown tensor types stays None rather than
+        // mislabeling the file as a known auxiliary body tensor.
+        let unknown_future = inspect_bytes(&header_with_tensors(
+            |entries| {
+                push_string_entry(entries, "general.architecture", "qwen35");
+                push_u32_entry(entries, "general.file_type", 999);
+                2
+            },
+            &[
+                ("blk.0.attn_q.weight", &[256, 64], 1, 256 * 64 * 2),
+                ("blk.0.ffn_gate.weight", &[256, 64], 99_999, 4096),
+            ],
+        ))
+        .unwrap();
+        assert_eq!(unknown_future.quantization, None);
+        assert_eq!(unknown_future.quantization_name, None);
     }
 }
